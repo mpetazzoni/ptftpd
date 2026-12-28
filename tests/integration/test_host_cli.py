@@ -19,8 +19,11 @@ import pytest
 from tftp_wire import MiniTFTPServer
 
 CLI_HELP_CASES = [
-    ("ptftpd", ["--rfc1350", "--port"]),
-    ("ptftp", ["--host", "--port", "--blksize", "--windowsize", "--rfc1350"]),
+    ("ptftpd", ["--rfc1350", "--port", "--timeout", "--stale-timeout"]),
+    (
+        "ptftp",
+        ["--host", "--port", "--blksize", "--windowsize", "--timeout", "--rfc1350"],
+    ),
     (
         "dhcpd",
         [

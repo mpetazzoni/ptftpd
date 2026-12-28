@@ -168,3 +168,4 @@ def test_create_request_and_errors():
         TFTPHelper.createRRQ("", "octet", {})
     assert TFTPHelper.get_data_size(512) == 516
     assert TFTPHelper.get_data_size(8) == 12
+    assert proto.TFTP_LAN_WINDOW_SIZE == 16

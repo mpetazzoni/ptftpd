@@ -35,6 +35,7 @@ import argparse
 import errno
 import io
 import logging
+import math
 import os
 import re
 import secrets
@@ -1110,7 +1111,13 @@ class TFTPServer:
     def _service_transfers(self):
         now = time.monotonic()
         for peer, peer_state in list(self.client_registry.items()):
-            if now - peer_state.last_activity > self.stale_timeout:
+            timeout = peer_state.get_timeout(self.retransmit_timeout)
+            effective_stale = self.stale_timeout
+            if proto.TFTP_OPTION_TIMEOUT in peer_state.opts:
+                effective_stale = max(
+                    effective_stale, timeout * max(2, self.max_retries + 1)
+                )
+            if now - peer_state.last_activity > effective_stale:
                 l.debug("Removed stale peer %s:%d.", *peer)
                 self.client_registry.pop(peer, None)
                 if peer_state.op == proto.OP_WRQ:
@@ -1126,7 +1133,6 @@ class TFTPServer:
             if peer_state.state == state.STATE_ERROR:
                 continue
 
-            timeout = peer_state.get_timeout(self.retransmit_timeout)
             if not peer_state.should_retransmit(now, timeout):
                 continue
 
@@ -1252,6 +1258,30 @@ def build_arg_parser():
         help="Listen for TFTP requests on PORT",
     )
     parser.add_argument(
+        "--timeout",
+        dest="timeout",
+        action="store",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Per-packet retransmit timeout in seconds "
+            f"(default: {state.STATE_RETRANSMIT_TIMEOUT:g})"
+        ),
+    )
+    parser.add_argument(
+        "--stale-timeout",
+        dest="stale_timeout",
+        action="store",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Idle timeout in seconds before dropping stale transfers "
+            f"(default: {state.STATE_TIMEOUT_SECS:g})"
+        ),
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         dest="loglevel",
@@ -1294,6 +1324,17 @@ def main(argv=None):
         parser.print_help()
         return 1
 
+    if options.timeout is not None and not (
+        math.isfinite(options.timeout) and options.timeout > 0
+    ):
+        sys.stderr.write("Timeout must be greater than 0.\n")
+        return 2
+    if options.stale_timeout is not None and not (
+        math.isfinite(options.stale_timeout) and options.stale_timeout > 0
+    ):
+        sys.stderr.write("Stale timeout must be greater than 0.\n")
+        return 2
+
     iface = options.iface
     root = os.path.abspath(options.root)
 
@@ -1306,7 +1347,14 @@ def main(argv=None):
     )
 
     try:
-        server = TFTPServer(iface, root, options.port, options.strict_rfc1350)
+        server = TFTPServer(
+            iface,
+            root,
+            options.port,
+            options.strict_rfc1350,
+            retransmit_timeout=options.timeout,
+            stale_timeout=options.stale_timeout,
+        )
     except TFTPServerConfigurationError as exc:
         sys.stderr.write(f"TFTP server configuration error: {exc}!\n")
         return 1

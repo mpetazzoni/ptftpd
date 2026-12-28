@@ -61,7 +61,7 @@ TFTP_LAN_PACKET_SIZE = 1400
 TFTP_DEFAULT_WINDOW_SIZE = 1
 
 # Enhanced window size for LAN networks
-TFTP_LAN_WINDOW_SIZE = 8
+TFTP_LAN_WINDOW_SIZE = 16
 
 # Maximum packet number (2^16). Block numbers wrap around from 65535 back
 # to TFTP_PACKETNUM_RESET (0) as required by RFC1350, including in strict

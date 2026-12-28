@@ -592,6 +592,7 @@ def test_client_cli_legacy_get_put_and_argparse(server, tmp_path, monkeypatch, c
         "--mode",
         "--blksize",
         "--windowsize",
+        "--timeout",
         "--dally-timeout",
         "--rfc1350",
     ):
@@ -610,6 +611,8 @@ def test_client_cli_legacy_get_put_and_argparse(server, tmp_path, monkeypatch, c
             "512",
             "-w",
             "4",
+            "-t",
+            "2.5",
             "-r",
         ]
     )
@@ -618,10 +621,16 @@ def test_client_cli_legacy_get_put_and_argparse(server, tmp_path, monkeypatch, c
     assert opts.mode == "netascii"
     assert opts.blksize == 512
     assert opts.windowsize == 4
+    assert opts.timeout == pytest.approx(2.5)
     assert opts.dally_timeout is None
     assert opts.rfc1350 is True
     assert parser.parse_args(["--dally-timeout", "0.5"]).dally_timeout == 0.5
     assert tftpclient.main(["--dally-timeout", "-1"]) == 2
+    assert tftpclient.main(["--dally-timeout", "nan"]) == 2
+    assert tftpclient.main(["--timeout", "0"]) == 2
+    assert tftpclient.main(["-t", "-1"]) == 2
+    assert tftpclient.main(["-t", "nan"]) == 2
+    assert tftpclient.main(["-t", "inf"]) == 2
     assert tftpclient.main(["-b", "1"]) == 2
     assert tftpclient.main(["-w", "70000"]) == 2
     assert tftpclient.main(["-p", "notanumber"]) == 2
@@ -887,3 +896,41 @@ def test_cli_blksize_alone_negotiates_default_windowsize_on_wire(tmp_path, monke
     assert filename == "sample.bin" and mode == "octet"
     assert opts[proto.TFTP_OPTION_BLKSIZE] == "4096"
     assert opts[proto.TFTP_OPTION_WINDOWSIZE] == str(proto.TFTP_LAN_WINDOW_SIZE)
+
+
+def test_cli_timeout_flag_behavior(monkeypatch):
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, peer, opts, mode, rfc1350, **kwargs):
+            captured["opts"] = dict(opts)
+            captured["rfc1350"] = rfc1350
+            captured.update(kwargs)
+
+        def serve_forever(self):
+            pass
+
+    monkeypatch.setattr(tftpclient, "TFTPClient", FakeClient)
+
+    # Integer 1..255 sets both socket timeout and RFC 2349 timeout option.
+    assert tftpclient.main(["-t", "5"]) == 0
+    assert captured["timeout"] == pytest.approx(5.0)
+    assert captured["opts"][proto.TFTP_OPTION_TIMEOUT] == 5
+
+    # Fractional or out-of-RFC-2349-range sets socket timeout locally only.
+    captured.clear()
+    assert tftpclient.main(["--timeout", "0.5"]) == 0
+    assert captured["timeout"] == pytest.approx(0.5)
+    assert proto.TFTP_OPTION_TIMEOUT not in captured["opts"]
+
+    captured.clear()
+    assert tftpclient.main(["--timeout", "300"]) == 0
+    assert captured["timeout"] == pytest.approx(300.0)
+    assert proto.TFTP_OPTION_TIMEOUT not in captured["opts"]
+
+    # Strict RFC 1350 mode sets socket timeout without RFC 2349 option.
+    captured.clear()
+    assert tftpclient.main(["-r", "-t", "5"]) == 0
+    assert captured["timeout"] == pytest.approx(5.0)
+    assert captured["rfc1350"] is True
+    assert proto.TFTP_OPTION_TIMEOUT not in captured["opts"]

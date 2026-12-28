@@ -1127,3 +1127,49 @@ def test_wrq_dally_only_reacks_matching_final_data_once(running_server, tmp_path
         code, _msg = TFTPHelper.parseERROR(data[2:])
         assert code == proto.ERROR_UNKNOWN_ID
         assert srv.dally_registry[client_addr].dally_until == dally_until
+
+
+def test_negotiated_timeout_prevents_premature_stale_purge(running_server, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "slow.bin").write_bytes(b"0123456789")
+    srv = running_server(root, retransmit_timeout=0.05, stale_timeout=1.0)
+
+    with RawPeer(timeout=1.0) as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ(
+                "slow.bin",
+                "octet",
+                {
+                    proto.TFTP_OPTION_BLKSIZE: 8,
+                    proto.TFTP_OPTION_TIMEOUT: 30,
+                },
+            )
+        )
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        oack = TFTPHelper.parseOACK(data[2:])
+        assert oack[proto.TFTP_OPTION_TIMEOUT] == "30"
+        peer.send(TFTPHelper.createACK(0))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_DATA
+        num, chunk = TFTPHelper.parseDATA(data[2:])
+        assert num == 1 and chunk == b"01234567"
+
+        client_addr = peer.sock.getsockname()
+        assert client_addr in srv.client_registry
+        peer_state = srv.client_registry[client_addr]
+        # Simulate 2 seconds of idle time (> stale_timeout=1.0s, < timeout=30s).
+        peer_state.last_activity = time.monotonic() - 2.0
+        srv._service_transfers()
+        assert client_addr in srv.client_registry
+
+        # Client can still finish the transfer cleanly.
+        peer.send(TFTPHelper.createACK(1))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_DATA
+        num, chunk = TFTPHelper.parseDATA(data[2:])
+        assert num == 2 and chunk == b"89"
+        peer.send(TFTPHelper.createACK(2))
+    assert wait_until(lambda: not srv.client_registry)

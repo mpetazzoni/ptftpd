@@ -43,6 +43,7 @@ library::
 
 import argparse
 import io
+import math
 import os
 import socket
 import sys
@@ -1268,6 +1269,14 @@ def usage():
         f"                         Must be between {proto.TFTP_WINDOWSIZE_MIN} and "
         f"{proto.TFTP_WINDOWSIZE_MAX}"
     )
+    print(
+        "  -t    --timeout <s>    Per-packet retransmit timeout in seconds "
+        f"(default: {state.STATE_RETRANSMIT_TIMEOUT:g})"
+    )
+    print(
+        f"                         Integer values {proto.TFTP_TIMEOUT_MIN}-"
+        f"{proto.TFTP_TIMEOUT_MAX} also negotiate RFC2349 timeout unless -r is set"
+    )
     print("        --dally-timeout <s>  Post-download re-ACK wait in seconds")
     print("                         (default: 0, disabled; enable for lossy links)")
     print()
@@ -1327,6 +1336,19 @@ def build_arg_parser():
         help=f"Set streaming window size (default: {proto.TFTP_LAN_WINDOW_SIZE})",
     )
     parser.add_argument(
+        "-t",
+        "--timeout",
+        type=float,
+        default=None,
+        metavar="<seconds>",
+        help=(
+            "Per-packet retransmit timeout in seconds "
+            f"(default: {state.STATE_RETRANSMIT_TIMEOUT:g}; integer values "
+            f"{proto.TFTP_TIMEOUT_MIN}-{proto.TFTP_TIMEOUT_MAX} also negotiate "
+            "RFC2349 timeout unless -r is set)"
+        ),
+    )
+    parser.add_argument(
         "--dally-timeout",
         type=float,
         default=None,
@@ -1374,7 +1396,19 @@ def main(argv=None):
             )
             return 2
         exts[proto.TFTP_OPTION_WINDOWSIZE] = options.windowsize
-    if options.dally_timeout is not None and not options.dally_timeout >= 0:
+    if options.timeout is not None:
+        if not (math.isfinite(options.timeout) and options.timeout > 0):
+            print("Timeout must be greater than 0")
+            return 2
+        if (
+            not options.rfc1350
+            and options.timeout.is_integer()
+            and proto.TFTP_TIMEOUT_MIN <= int(options.timeout) <= proto.TFTP_TIMEOUT_MAX
+        ):
+            exts[proto.TFTP_OPTION_TIMEOUT] = int(options.timeout)
+    if options.dally_timeout is not None and not (
+        math.isfinite(options.dally_timeout) and options.dally_timeout >= 0
+    ):
         print("Dally timeout must be 0 or greater")
         return 2
 
@@ -1383,6 +1417,7 @@ def main(argv=None):
         exts,
         options.mode,
         options.rfc1350,
+        timeout=options.timeout,
         dally_timeout=options.dally_timeout,
         verbose=True,
     )

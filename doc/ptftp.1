@@ -38,7 +38,13 @@ Transfer mode, netascii or octet (default: octet).
 Block size in bytes (default: 1400).
 .TP
 .RB \-w " WINDOWSIZE", " " \-\-windowsize= "WINDOWSIZE"
-Streaming window size in packets (default: 8; capped at 64).
+Streaming window size in packets (default: 16; capped at 64).
+.TP
+.RB \-t " SECONDS", " " \-\-timeout= "SECONDS"
+Per-packet retransmit timeout in seconds (default: 1). Integer values from 1
+to 255 also negotiate the RFC 2349 timeout option unless
+.BR \-r
+is set.
 .TP
 .B \-\-dally-timeout=SECONDS
 Keep listening after a completed download to re-ACK a retransmitted final

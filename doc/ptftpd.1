@@ -30,6 +30,14 @@ applies).
 .RB \-p " PORT", " " \-\-port= "PORT"
 Listening UDP port (default: 69).
 .TP
+.B \-\-timeout=SECONDS
+Per-packet retransmit timeout in seconds (default: 1).
+.TP
+.B \-\-stale-timeout=SECONDS
+Idle timeout in seconds before dropping stale transfers (default: 10).
+Transfers that negotiate a larger RFC 2349 timeout are kept alive for at least
+their negotiated timeout window.
+.TP
 \-v, \-\-verbose
 Output information messages.
 .TP

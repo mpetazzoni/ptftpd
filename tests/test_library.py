@@ -109,18 +109,86 @@ def test_notify_engines_return_installable_handlers():
 def test_server_cli_argument_parser_and_main_errors(tmp_path, monkeypatch, capsys):
     assert tftpserver.main(["--help"]) == 0
     out = capsys.readouterr().out
-    for flag in ("--rfc1350", "--port", "--verbose", "--debug"):
+    for flag in (
+        "--rfc1350",
+        "--port",
+        "--timeout",
+        "--stale-timeout",
+        "--verbose",
+        "--debug",
+    ):
         assert flag in out
 
     parser = tftpserver.build_arg_parser()
-    opts = parser.parse_args(["127.0.0.1", str(tmp_path), "-p", "6969", "-v", "-r"])
+    opts = parser.parse_args(
+        [
+            "127.0.0.1",
+            str(tmp_path),
+            "-p",
+            "6969",
+            "--timeout",
+            "2.5",
+            "--stale-timeout",
+            "30",
+            "-v",
+            "-r",
+        ]
+    )
     assert opts.iface == "127.0.0.1"
     assert opts.root == str(tmp_path)
     assert opts.port == 6969
+    assert opts.timeout == pytest.approx(2.5)
+    assert opts.stale_timeout == pytest.approx(30.0)
     assert opts.loglevel == tftpserver.logging.INFO
     assert opts.strict_rfc1350 is True
     opts = parser.parse_args(["127.0.0.1", str(tmp_path), "-D"])
     assert opts.loglevel == tftpserver.logging.DEBUG
+    assert opts.timeout is None
+    assert opts.stale_timeout is None
+
+    # Invalid timeout/stale-timeout values are rejected.
+    for bad_args in (
+        ["--timeout", "0", "127.0.0.1", str(tmp_path)],
+        ["--timeout", "-1", "127.0.0.1", str(tmp_path)],
+        ["--timeout", "nan", "127.0.0.1", str(tmp_path)],
+        ["--stale-timeout", "0", "127.0.0.1", str(tmp_path)],
+        ["--stale-timeout", "-5", "127.0.0.1", str(tmp_path)],
+        ["--stale-timeout", "inf", "127.0.0.1", str(tmp_path)],
+    ):
+        assert tftpserver.main(bad_args) == 2
+
+    # Timeout flags are forwarded to TFTPServer.
+    captured = {}
+
+    class FakeServer:
+        def __init__(self, iface, root, port, strict_rfc1350, **kwargs):
+            captured["port"] = port
+            captured["strict_rfc1350"] = strict_rfc1350
+            captured.update(kwargs)
+
+        def serve_forever(self):
+            pass
+
+        def server_close(self):
+            pass
+
+    monkeypatch.setattr(tftpserver, "TFTPServer", FakeServer)
+    assert (
+        tftpserver.main(
+            [
+                "--timeout",
+                "0.5",
+                "--stale-timeout",
+                "25",
+                "127.0.0.1",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    assert captured["retransmit_timeout"] == pytest.approx(0.5)
+    assert captured["stale_timeout"] == pytest.approx(25.0)
+    monkeypatch.undo()
 
     # Configuration errors are reported as clean text, not e.args tuples.
     rc = tftpserver.main(["127.0.0.1", str(tmp_path / "no-such-root")])
