@@ -25,8 +25,9 @@ Changed
 
 - Packaging moved to ``pyproject.toml`` and hatchling with ``uv.lock``;
   version is 2.0.0.
-- TFTP server/client rewritten as an iterative state machine with RFC 7440
-  windowing, block wraparound and netascii support.
+- TFTP server/client rewritten as an iterative state machine with RFC 2349
+  timeout and transfer size options, RFC 7440 windowing, block wraparound and
+  netascii support.
 - TFTP, BOOTP, DHCP and PXE servers ported to Python 3 (#11).
 - ``pxed`` accepts scope, known-client, TFTP-server and DNS options.
 

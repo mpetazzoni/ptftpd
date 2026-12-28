@@ -1,9 +1,8 @@
 # Releasing
 
-`.github/workflows/publish.yml` publishes to PyPI when a GitHub release is
-published. It verifies the tag matches `ptftplib/version.py`, runs tests and
-package checks, builds the wheel and sdist, and uploads them with PyPI
-provenance attestations.
+`.github/workflows/publish.yml` publishes to PyPI when a release is published:
+it checks out the release tag, verifies it matches `ptftplib/version.py`, runs
+tests and package checks, and uploads the wheel/sdist with provenance.
 
 The workflows target `main`. The default branch is currently `master`; rename
 it to `main` (and update clones/remotes) before the first release so push
@@ -25,8 +24,8 @@ triggers run. All release work happens on `main`.
   reused. Fix a bad release forward with a new version.
 - **One-time PyPI trusted publisher** (no API token): owner `mpetazzoni`,
   repository `ptftpd`, workflow `publish.yml`, environment `pypi`. The
-  `publish` job uses `environment: pypi` and `id-token: write`; optionally
-  require approval on the GitHub `pypi` environment.
+  `publish` job uses `environment: pypi` with `id-token: write`,
+  `attestations: write`, `actions: read`, `contents: read`; approval optional.
 
 ## Preflight on `main`
 
@@ -71,8 +70,9 @@ gh release create "ptftpd-$VERSION" \
 #   --title "ptftpd $VERSION" --generate-notes --draft
 # gh release edit "ptftpd-$VERSION" --draft=false
 
-RUN_ID=$(gh run list --workflow publish.yml --limit 1 \
-  --json databaseId --jq '.[0].databaseId')
+# Select the publish run for RELEASE_SHA; re-run if empty (it may appear late).
+RUN_ID=$(gh run list --workflow publish.yml --commit "$RELEASE_SHA" \
+  --limit 1 --json databaseId --jq '.[0].databaseId')
 gh run watch "$RUN_ID" --exit-status
 gh run view "$RUN_ID" --log-failed        # on failure
 

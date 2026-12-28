@@ -30,7 +30,7 @@ The ``bin/`` scripts also run from a checkout with ``PYTHONPATH=$PWD``.
 Tools
 -----
 
-- ``ptftpd``: TFTP server (RFC 1350/2347/2348/2349/7440, no timeout option).
+- ``ptftpd``: TFTP server (RFC 1350/2347/2348/2349/7440).
 - ``ptftp``: interactive TFTP client (same RFCs).
 - ``dhcpd``: minimal PXE DHCP server with scopes and MAC-based leases.
 - ``bootpd``: minimal BOOTP server (RFC 951/1497).
@@ -42,9 +42,10 @@ Every tool supports ``--help``. ``dhcpd``, ``bootpd`` and ``pxed`` need Linux
 RFC 1350 mode
 -------------
 
-Transfers support RFC 7440 windowing and 16-bit block number wraparound for
-files of any size. Pass ``--rfc1350`` to ``ptftpd`` or ``ptftp`` to disable
-extensions and wraparound.
+Transfers support RFC 2349 timeout and transfer size options, RFC 7440
+windowing, and 16-bit block number wraparound for files of any size. Pass
+``--rfc1350`` to ``ptftpd`` or ``ptftp`` to disable TFTP option extensions;
+16-bit block number wraparound still applies.
 
 TFTP server
 -----------

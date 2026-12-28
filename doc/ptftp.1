@@ -7,10 +7,11 @@ ptftp \- Interactive pure-Python TFTP client
 .SH DESCRIPTION
 .B ptftp
 is an interactive TFTP client supporting RFC 1350, the option extension
-(RFC 2347), block size (RFC 2348), transfer size (RFC 2349, no timeout option)
-and window size (RFC 7440) options. Block numbers wrap at 65535 for large
-transfers; disable extensions and wraparound with
-.BR \-r .
+(RFC 2347), block size (RFC 2348), timeout interval and transfer size
+(RFC 2349), and window size (RFC 7440) options. Block numbers wrap at 65535
+for large transfers; disable option extensions with
+.BR \-r
+(block wraparound still applies).
 It connects to UDP port 69 by default and presents a
 .B tftp>
 prompt.
@@ -21,7 +22,8 @@ Options may be given in any order.
 Show help and usage.
 .TP
 \-r, \-\-rfc1350
-Strict RFC 1350 mode: no extensions or block wraparound.
+Strict RFC 1350 mode: disable TFTP option extensions (block wraparound still
+applies).
 .TP
 .RB \-h " HOST", " " \-\-host= "HOST"
 Server host (default: localhost).
