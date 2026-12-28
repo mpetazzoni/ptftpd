@@ -34,21 +34,32 @@ import threading
 
 from . import dhcpserver, notify, tftpserver
 
-l = notify.getLogger('pxed')
+l = notify.getLogger("pxed")
 
 
 class DHCPThread(threading.Thread):
-    def __init__(self, iface, bootfile, router, answer_all_requests,
-                 name_servers, scope=None, accept_known_clients=False,
-                 tftp_server=None):
+    def __init__(
+        self,
+        iface,
+        bootfile,
+        router,
+        answer_all_requests,
+        name_servers,
+        scope=None,
+        accept_known_clients=False,
+        tftp_server=None,
+    ):
         threading.Thread.__init__(self, daemon=True)
         self.server = dhcpserver.DHCPServer(
-            iface, bootfile, router=router,
+            iface,
+            bootfile,
+            router=router,
             tftp_server=tftp_server,
             answer_all_requests=answer_all_requests,
             name_servers=name_servers,
             scope=scope,
-            accept_known_clients=accept_known_clients)
+            accept_known_clients=accept_known_clients,
+        )
 
     def run(self):
         self.server.serve_forever()
@@ -59,38 +70,81 @@ def build_option_parser():
 
     usage = "Usage: %prog [options] <iface> <TFTP root> <PXE boot filename>"
     parser = optparse.OptionParser(usage=usage)
-    parser.add_option("-r", "--rfc1350", dest="strict_rfc1350",
-                      action="store_true", default=False,
-                      help="Run in strict RFC1350 compliance mode, "
-                      "with no extensions")
-    parser.add_option("-g", "--gateway", dest="router", default=None,
-                      help="The IP address of the default gateway "
-                      "(by default, the IP of the PXE server)")
-    parser.add_option("-t", "--tftp-server", dest="tftp_server", default=None,
-                      help="The IP address of the TFTP server, if not running "
-                      "on this machine")
-    parser.add_option("-a", "--answer-all-dhcp-requests",
-                      dest="answer_all_requests",
-                      help="Enables DHCP response to all clients, "
-                           "default is PXE clients only",
-                      action="store_true", default=False)
-    parser.add_option("-n", "--name-servers", dest="name_servers",
-                      action='append', metavar='NAME_SERVER',
-                      help="Domain Name Servers (DNS) IPs to provide to DHCP "
-                           "client. Use multiple flags to specify up to 3 DNS "
-                           "servers", default=None)
-    parser.add_option("-s", "--scope", dest="scope", metavar='START-END',
-                      help="Address range to allocate DHCP leases from",
-                      default=None)
-    parser.add_option("--accept-known-clients", dest="accept_known_clients",
-                      action="store_true", default=False,
-                      help="Answer non-PXE DHCP requests from clients that "
-                           "were previously seen making a PXE request")
-    parser.add_option("-v", "--verbose", dest="loglevel", action="store_const",
-                      const=logging.INFO, help="Output information messages",
-                      default=logging.WARNING)
-    parser.add_option("-D", "--debug", dest="loglevel", action="store_const",
-                      const=logging.DEBUG, help="Output debugging information")
+    parser.add_option(
+        "-r",
+        "--rfc1350",
+        dest="strict_rfc1350",
+        action="store_true",
+        default=False,
+        help="Run in strict RFC1350 compliance mode, with no extensions",
+    )
+    parser.add_option(
+        "-g",
+        "--gateway",
+        dest="router",
+        default=None,
+        help="The IP address of the default gateway "
+        "(by default, the IP of the PXE server)",
+    )
+    parser.add_option(
+        "-t",
+        "--tftp-server",
+        dest="tftp_server",
+        default=None,
+        help="The IP address of the TFTP server, if not running on this machine",
+    )
+    parser.add_option(
+        "-a",
+        "--answer-all-dhcp-requests",
+        dest="answer_all_requests",
+        help="Enables DHCP response to all clients, default is PXE clients only",
+        action="store_true",
+        default=False,
+    )
+    parser.add_option(
+        "-n",
+        "--name-servers",
+        dest="name_servers",
+        action="append",
+        metavar="NAME_SERVER",
+        help="Domain Name Servers (DNS) IPs to provide to DHCP "
+        "client. Use multiple flags to specify up to 3 DNS "
+        "servers",
+        default=None,
+    )
+    parser.add_option(
+        "-s",
+        "--scope",
+        dest="scope",
+        metavar="START-END",
+        help="Address range to allocate DHCP leases from",
+        default=None,
+    )
+    parser.add_option(
+        "--accept-known-clients",
+        dest="accept_known_clients",
+        action="store_true",
+        default=False,
+        help="Answer non-PXE DHCP requests from clients that "
+        "were previously seen making a PXE request",
+    )
+    parser.add_option(
+        "-v",
+        "--verbose",
+        dest="loglevel",
+        action="store_const",
+        const=logging.INFO,
+        help="Output information messages",
+        default=logging.WARNING,
+    )
+    parser.add_option(
+        "-D",
+        "--debug",
+        dest="loglevel",
+        action="store_const",
+        const=logging.DEBUG,
+        help="Output debugging information",
+    )
     return parser
 
 
@@ -102,43 +156,56 @@ def main(argv=None):
         return 1
 
     if options.name_servers and len(options.name_servers) > 3:
-        print('Error: up to 3 DNS servers allowed\n')
+        print("Error: up to 3 DNS servers allowed\n")
         parser.print_help()
         return 1
 
     iface, root, bootfile = args
 
     # Setup notification logging
-    notify.StreamEngine.install(l, stream=sys.stdout,
-                                loglevel=options.loglevel,
-                                fmt='%(levelname)s(%(name)s): %(message)s')
-    notify.StreamEngine.install(dhcpserver.l, stream=sys.stdout,
-                                loglevel=options.loglevel,
-                                fmt='%(levelname)s(%(name)s): %(message)s')
-    notify.StreamEngine.install(tftpserver.l, stream=sys.stdout,
-                                loglevel=options.loglevel,
-                                fmt='%(levelname)s(%(name)s): %(message)s')
+    notify.StreamEngine.install(
+        l,
+        stream=sys.stdout,
+        loglevel=options.loglevel,
+        fmt="%(levelname)s(%(name)s): %(message)s",
+    )
+    notify.StreamEngine.install(
+        dhcpserver.l,
+        stream=sys.stdout,
+        loglevel=options.loglevel,
+        fmt="%(levelname)s(%(name)s): %(message)s",
+    )
+    notify.StreamEngine.install(
+        tftpserver.l,
+        stream=sys.stdout,
+        loglevel=options.loglevel,
+        fmt="%(levelname)s(%(name)s): %(message)s",
+    )
 
     try:
-        dhcp = DHCPThread(iface, bootfile, options.router,
-                          options.answer_all_requests, options.name_servers,
-                          scope=options.scope,
-                          accept_known_clients=options.accept_known_clients,
-                          tftp_server=options.tftp_server)
-        tftp = tftpserver.TFTPServer(iface, root,
-                                     strict_rfc1350=options.strict_rfc1350)
+        dhcp = DHCPThread(
+            iface,
+            bootfile,
+            options.router,
+            options.answer_all_requests,
+            options.name_servers,
+            scope=options.scope,
+            accept_known_clients=options.accept_known_clients,
+            tftp_server=options.tftp_server,
+        )
+        tftp = tftpserver.TFTPServer(iface, root, strict_rfc1350=options.strict_rfc1350)
     except tftpserver.TFTPServerConfigurationError as e:
-        sys.stderr.write(f'TFTP server configuration error: {e}!\n')
+        sys.stderr.write(f"TFTP server configuration error: {e}!\n")
         return 1
     except NotImplementedError as e:
-        sys.stderr.write(f'{e}\n')
+        sys.stderr.write(f"{e}\n")
         return 1
     except ValueError as e:
-        sys.stderr.write(f'Configuration error: {e}\n')
+        sys.stderr.write(f"Configuration error: {e}\n")
         return 1
     except OSError as e:
         code = errno.errorcode.get(e.errno, e.errno)
-        sys.stderr.write(f'Socket error ({code}): {e}!\n')
+        sys.stderr.write(f"Socket error ({code}): {e}!\n")
         return 1
 
     dhcp.start()
@@ -146,7 +213,7 @@ def main(argv=None):
     return 0
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     try:
         sys.exit(main())
     except KeyboardInterrupt:

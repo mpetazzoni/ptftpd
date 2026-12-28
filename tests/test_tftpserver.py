@@ -1,4 +1,3 @@
-# coding=utf-8
 """Tests for the TFTP server (protocol, options, jail, dynamic loader)."""
 
 import io
@@ -21,7 +20,7 @@ from ptftplib.tftpserver import (
 class RawPeer:
     def __init__(self, timeout=1.0):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(('127.0.0.1', 0))
+        self.sock.bind(("127.0.0.1", 0))
         self.sock.settimeout(timeout)
         self.server = None
 
@@ -59,9 +58,9 @@ def running_server(tmp_path):
 
     def _start(root=None, **kwargs):
         if root is None:
-            root = tmp_path / 'root'
+            root = tmp_path / "root"
             root.mkdir(exist_ok=True)
-        srv = TFTPServer('127.0.0.1', str(root), port=0, **kwargs)
+        srv = TFTPServer("127.0.0.1", str(root), port=0, **kwargs)
         srv.start()
         servers.append(srv)
         return srv
@@ -80,17 +79,17 @@ def wait_until(predicate, timeout=1.0):
     return predicate()
 
 
-def raw_download(port, filename, mode='octet', opts=None, blksize=512):
+def raw_download(port, filename, mode="octet", opts=None, blksize=512):
     """Download via raw UDP, returning bytes."""
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', port)
+        peer.server = ("127.0.0.1", port)
         peer.send(TFTPHelper.createRRQ(filename, mode, opts or {}))
         first_op, data, _ = peer.recv_op()
         if first_op == proto.OP_ERROR:
             raise AssertionError(TFTPHelper.parseERROR(data[2:]))
         if first_op == proto.OP_OACK:
             oack = TFTPHelper.parseOACK(data[2:])
-            blksize = int(oack.get('blksize', blksize))
+            blksize = int(oack.get("blksize", blksize))
             peer.send(TFTPHelper.createACK(0))
             data_op, data, _ = peer.recv_op()
             assert data_op == proto.OP_DATA
@@ -110,51 +109,58 @@ def raw_download(port, filename, mode='octet', opts=None, blksize=512):
 
 
 def test_rrq_only_requested_options_echoed(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    (root / 'file.bin').write_bytes(b'0123456789')
+    (root / "file.bin").write_bytes(b"0123456789")
     srv = running_server(root)
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createRRQ(
-            'file.bin', 'octet', {proto.TFTP_OPTION_BLKSIZE: 8}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ("file.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 8})
+        )
         op, data, _ = peer.recv_op()
         assert op == proto.OP_OACK
         oack = TFTPHelper.parseOACK(data[2:])
-        assert oack == {proto.TFTP_OPTION_BLKSIZE: '8'}
+        assert oack == {proto.TFTP_OPTION_BLKSIZE: "8"}
         peer.send(TFTPHelper.createACK(0))
 
         op, data, _ = peer.recv_op()
         assert op == proto.OP_DATA
         num, chunk = TFTPHelper.parseDATA(data[2:])
-        assert num == 1 and chunk == b'01234567'
+        assert num == 1 and chunk == b"01234567"
         assert len(data) <= 8 + 4
         peer.send(TFTPHelper.createACK(1))
 
         op, data, _ = peer.recv_op()
         num, chunk = TFTPHelper.parseDATA(data[2:])
-        assert num == 2 and chunk == b'89'
+        assert num == 2 and chunk == b"89"
         peer.send(TFTPHelper.createACK(2))
 
 
 def test_rrq_options_tsize_windowsize_and_empty_final(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    (root / 'file.bin').write_bytes(b'A' * 10)
+    (root / "file.bin").write_bytes(b"A" * 10)
     srv = running_server(root)
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createRRQ(
-            'file.bin', 'octet',
-            {proto.TFTP_OPTION_BLKSIZE: 8,
-             proto.TFTP_OPTION_WINDOWSIZE: 3,
-             proto.TFTP_OPTION_TSIZE: 0}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ(
+                "file.bin",
+                "octet",
+                {
+                    proto.TFTP_OPTION_BLKSIZE: 8,
+                    proto.TFTP_OPTION_WINDOWSIZE: 3,
+                    proto.TFTP_OPTION_TSIZE: 0,
+                },
+            )
+        )
         op, data, _ = peer.recv_op()
         assert op == proto.OP_OACK
         oack = TFTPHelper.parseOACK(data[2:])
-        assert oack == {'blksize': '8', 'windowsize': '3', 'tsize': '10'}
+        assert oack == {"blksize": "8", "windowsize": "3", "tsize": "10"}
         peer.send(TFTPHelper.createACK(0))
 
         packets = []
@@ -166,43 +172,48 @@ def test_rrq_options_tsize_windowsize_and_empty_final(running_server, tmp_path):
             if len(chunk) < 8:
                 peer.send(TFTPHelper.createACK(num))
                 break
-        assert packets == [(1, b'A' * 8), (2, b'AA')]
+        assert packets == [(1, b"A" * 8), (2, b"AA")]
 
 
 def test_unsupported_and_unknown_options(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    (root / 'file.bin').write_bytes(b'hello')
+    (root / "file.bin").write_bytes(b"hello")
     srv = running_server(root)
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createRRQ(
-            'file.bin', 'octet',
-            {'unknownopt': '1', proto.TFTP_OPTION_BLKSIZE: '8'}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ(
+                "file.bin", "octet", {"unknownopt": "1", proto.TFTP_OPTION_BLKSIZE: "8"}
+            )
+        )
         op, data, _ = peer.recv_op()
         assert op == proto.OP_OACK
         # Unknown option is not echoed, requested known one is.
-        assert TFTPHelper.parseOACK(data[2:]) == {'blksize': '8'}
+        assert TFTPHelper.parseOACK(data[2:]) == {"blksize": "8"}
 
 
-@pytest.mark.parametrize('opts', [
-    {'blksize': 'abc'},
-    {'blksize': '4'},
-    {'windowsize': '0'},
-    {'timeout': '0'},
-    {'tsize': '-1'},
-    {'tsize': '5'},  # RRQ tsize must be 0
-])
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {"blksize": "abc"},
+        {"blksize": "4"},
+        {"windowsize": "0"},
+        {"timeout": "0"},
+        {"tsize": "-1"},
+        {"tsize": "5"},  # RRQ tsize must be 0
+    ],
+)
 def test_invalid_options_negotiation_failure(running_server, tmp_path, opts):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    (root / 'file.bin').write_bytes(b'hello')
+    (root / "file.bin").write_bytes(b"hello")
     srv = running_server(root)
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createRRQ('file.bin', 'octet', opts))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createRRQ("file.bin", "octet", opts))
         op, data, _ = peer.recv_op()
         assert op == proto.OP_ERROR
         code, _msg = TFTPHelper.parseERROR(data[2:])
@@ -210,44 +221,46 @@ def test_invalid_options_negotiation_failure(running_server, tmp_path, opts):
 
 
 def test_wrq_tsize_echoed_and_upload(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
     srv = running_server(root)
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createWRQ(
-            'uploaded.bin', 'octet',
-            {proto.TFTP_OPTION_BLKSIZE: 8,
-             proto.TFTP_OPTION_TSIZE: 5}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createWRQ(
+                "uploaded.bin",
+                "octet",
+                {proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_TSIZE: 5},
+            )
+        )
         op, data, _ = peer.recv_op()
         assert op == proto.OP_OACK
-        assert TFTPHelper.parseOACK(data[2:]) == {
-            'blksize': '8', 'tsize': '5'}
-        peer.send(TFTPHelper.createDATA(1, b'hello'))
+        assert TFTPHelper.parseOACK(data[2:]) == {"blksize": "8", "tsize": "5"}
+        peer.send(TFTPHelper.createDATA(1, b"hello"))
         op, data, _ = peer.recv_op()
         assert op == proto.OP_ACK
         assert TFTPHelper.parseACK(data[2:]) == 1
-    assert (root / 'uploaded.bin').read_bytes() == b'hello'
+    assert (root / "uploaded.bin").read_bytes() == b"hello"
 
 
 def test_blksize_clamped_to_udp_limit(running_server, tmp_path, monkeypatch):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
     payload = bytes(range(256)) * 12  # 3072 bytes
-    (root / 'big.bin').write_bytes(payload)
-    monkeypatch.setattr(tftpserver, 'get_max_udp_datagram_size',
-                        lambda: 1024)
+    (root / "big.bin").write_bytes(payload)
+    monkeypatch.setattr(tftpserver, "get_max_udp_datagram_size", lambda: 1024)
     srv = running_server(root)
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createRRQ(
-            'big.bin', 'octet', {proto.TFTP_OPTION_BLKSIZE: 65464}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ("big.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 65464})
+        )
         op, data, _ = peer.recv_op()
         assert op == proto.OP_OACK
         oack = TFTPHelper.parseOACK(data[2:])
-        assert oack['blksize'] == '1020'
+        assert oack["blksize"] == "1020"
         peer.send(TFTPHelper.createACK(0))
         received = bytearray()
         while True:
@@ -263,58 +276,65 @@ def test_blksize_clamped_to_udp_limit(running_server, tmp_path, monkeypatch):
 
 
 def test_strict_rfc1350_ignores_options(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    (root / 'file.bin').write_bytes(b'hello strict')
+    (root / "file.bin").write_bytes(b"hello strict")
     srv = running_server(root, strict_rfc1350=True)
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createRRQ(
-            'file.bin', 'octet',
-            {proto.TFTP_OPTION_BLKSIZE: 8,
-             proto.TFTP_OPTION_TSIZE: 0}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ(
+                "file.bin",
+                "octet",
+                {proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_TSIZE: 0},
+            )
+        )
         op, data, _ = peer.recv_op()
         assert op == proto.OP_DATA
         num, chunk = TFTPHelper.parseDATA(data[2:])
-        assert num == 1 and chunk == b'hello strict'
+        assert num == 1 and chunk == b"hello strict"
         peer.send(TFTPHelper.createACK(1))
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createWRQ(
-            'strict-up.bin', 'octet', {proto.TFTP_OPTION_BLKSIZE: 8}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createWRQ(
+                "strict-up.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 8}
+            )
+        )
         op, data, _ = peer.recv_op()
         assert op == proto.OP_ACK
         assert TFTPHelper.parseACK(data[2:]) == 0
-        peer.send(TFTPHelper.createDATA(1, b'abc'))
+        peer.send(TFTPHelper.createDATA(1, b"abc"))
         op, data, _ = peer.recv_op()
         assert op == proto.OP_ACK
         assert TFTPHelper.parseACK(data[2:]) == 1
-    assert (root / 'strict-up.bin').read_bytes() == b'abc'
+    assert (root / "strict-up.bin").read_bytes() == b"abc"
 
 
 def test_empty_file_and_exact_block_multiple(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    (root / 'empty.bin').write_bytes(b'')
-    (root / 'exact.bin').write_bytes(b'X' * 16)
+    (root / "empty.bin").write_bytes(b"")
+    (root / "exact.bin").write_bytes(b"X" * 16)
     srv = running_server(root)
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createRRQ('empty.bin', 'octet', {}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createRRQ("empty.bin", "octet", {}))
         op, data, _ = peer.recv_op()
         assert op == proto.OP_DATA
         num, chunk = TFTPHelper.parseDATA(data[2:])
-        assert num == 1 and chunk == b''
+        assert num == 1 and chunk == b""
         assert len(data) == 4
         peer.send(TFTPHelper.createACK(1))
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createRRQ(
-            'exact.bin', 'octet', {proto.TFTP_OPTION_BLKSIZE: 8}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ("exact.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 8})
+        )
         op, data, _ = peer.recv_op()
         assert op == proto.OP_OACK
         peer.send(TFTPHelper.createACK(0))
@@ -331,34 +351,40 @@ def test_empty_file_and_exact_block_multiple(running_server, tmp_path):
 
 
 def test_path_traversal_and_windows_separators(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    (root / 'sub').mkdir()
-    (root / 'sub' / 'file.txt').write_bytes(b'inside')
-    (tmp_path / 'secret.txt').write_bytes(b'secret')
-    link = root / 'link'
-    link.symlink_to(tmp_path / 'secret.txt')
+    (root / "sub").mkdir()
+    (root / "sub" / "file.txt").write_bytes(b"inside")
+    (tmp_path / "secret.txt").write_bytes(b"secret")
+    link = root / "link"
+    link.symlink_to(tmp_path / "secret.txt")
     srv = running_server(root)
 
-    for bad in ['../secret.txt', '..\\secret.txt', 'sub/../../secret.txt',
-                'link', 'C:\\Windows\\win.ini', '..\\\\secret.txt']:
+    for bad in [
+        "../secret.txt",
+        "..\\secret.txt",
+        "sub/../../secret.txt",
+        "link",
+        "C:\\Windows\\win.ini",
+        "..\\\\secret.txt",
+    ]:
         with RawPeer() as peer:
-            peer.server = ('127.0.0.1', srv.port)
-            peer.send(TFTPHelper.createRRQ(bad, 'octet', {}))
+            peer.server = ("127.0.0.1", srv.port)
+            peer.send(TFTPHelper.createRRQ(bad, "octet", {}))
             op, data, _ = peer.recv_op()
             assert op == proto.OP_ERROR, bad
             code, _ = TFTPHelper.parseERROR(data[2:])
             assert code == proto.ERROR_ACCESS_VIOLATION, bad
 
     # Leading slash and Windows-style separators resolve inside the root.
-    assert raw_download(srv.port, 'sub\\file.txt') == b'inside'
-    assert raw_download(srv.port, '/sub/file.txt') == b'inside'
-    assert raw_download(srv.port, '\\sub\\file.txt') == b'inside'
+    assert raw_download(srv.port, "sub\\file.txt") == b"inside"
+    assert raw_download(srv.port, "/sub/file.txt") == b"inside"
+    assert raw_download(srv.port, "\\sub\\file.txt") == b"inside"
     # A leading-slash absolute path is rooted inside the jail, not served
     # from the real filesystem root.
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createRRQ('/etc/passwd', 'octet', {}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createRRQ("/etc/passwd", "octet", {}))
         op, data, _ = peer.recv_op()
         assert op == proto.OP_ERROR
         code, _ = TFTPHelper.parseERROR(data[2:])
@@ -366,160 +392,168 @@ def test_path_traversal_and_windows_separators(running_server, tmp_path):
 
 
 def test_wrq_existing_file_rejected_and_sane_retry(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    existing = root / 'existing.bin'
-    existing.write_bytes(b'original')
+    existing = root / "existing.bin"
+    existing.write_bytes(b"original")
     srv = running_server(root)
 
     for _ in range(2):
         with RawPeer() as peer:
-            peer.server = ('127.0.0.1', srv.port)
-            peer.send(TFTPHelper.createWRQ(
-                'existing.bin', 'octet',
-                {proto.TFTP_OPTION_BLKSIZE: 8}))
+            peer.server = ("127.0.0.1", srv.port)
+            peer.send(
+                TFTPHelper.createWRQ(
+                    "existing.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 8}
+                )
+            )
             op, data, _ = peer.recv_op()
             assert op == proto.OP_ERROR
             code, _ = TFTPHelper.parseERROR(data[2:])
             assert code == proto.ERROR_FILE_ALREADY_EXISTS
-    assert existing.read_bytes() == b'original'
+    assert existing.read_bytes() == b"original"
 
     # A subsequent valid WRQ to a new name still works.
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createWRQ('new.bin', 'octet', {}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createWRQ("new.bin", "octet", {}))
         op, data, _ = peer.recv_op()
         assert op == proto.OP_ACK
-        peer.send(TFTPHelper.createDATA(1, b'new content'))
+        peer.send(TFTPHelper.createDATA(1, b"new content"))
         op, data, _ = peer.recv_op()
         assert TFTPHelper.get_opcode(data) == proto.OP_ACK
-    assert (root / 'new.bin').read_bytes() == b'new content'
+    assert (root / "new.bin").read_bytes() == b"new content"
 
 
 def test_wrq_failed_transfers_leave_no_empty_files(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
     srv = running_server(root)
 
     # Option negotiation failure must not create the target file.
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createWRQ(
-            'badopt.bin', 'octet', {proto.TFTP_OPTION_BLKSIZE: 'bogus'}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createWRQ(
+                "badopt.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: "bogus"}
+            )
+        )
         op, data, _ = peer.recv_op()
         assert op == proto.OP_ERROR
         code, _ = TFTPHelper.parseERROR(data[2:])
         assert code == proto.ERROR_OPTION_NEGOCIATION
-    assert not (root / 'badopt.bin').exists()
+    assert not (root / "badopt.bin").exists()
 
     # A client ERROR mid-upload removes the partial file.
     peer = RawPeer()
     try:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createWRQ(
-            'partial.bin', 'octet', {proto.TFTP_OPTION_BLKSIZE: 8}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createWRQ("partial.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 8})
+        )
         op, data, _ = peer.recv_op()
         assert op == proto.OP_OACK
-        peer.send(TFTPHelper.createDATA(1, b'12345678'))
+        peer.send(TFTPHelper.createDATA(1, b"12345678"))
         op, data, _ = peer.recv_op()
         assert TFTPHelper.get_opcode(data) == proto.OP_ACK
-        assert (root / 'partial.bin').exists()
-        peer.send(TFTPHelper.createERROR(proto.ERROR_UNDEF, 'abort'))
-        assert wait_until(lambda: not (root / 'partial.bin').exists())
+        assert (root / "partial.bin").exists()
+        peer.send(TFTPHelper.createERROR(proto.ERROR_UNDEF, "abort"))
+        assert wait_until(lambda: not (root / "partial.bin").exists())
     finally:
         peer.close()
     assert not srv.client_registry
 
 
 def test_wrq_allow_overwrite(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    target = root / 'over.bin'
-    target.write_bytes(b'old')
+    target = root / "over.bin"
+    target.write_bytes(b"old")
     srv = running_server(root, allow_overwrite=True)
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createWRQ('over.bin', 'octet', {}))
-        op, data, _ = peer.recv_op()
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createWRQ("over.bin", "octet", {}))
+        _, data, _ = peer.recv_op()
         assert TFTPHelper.get_opcode(data) == proto.OP_ACK
-        peer.send(TFTPHelper.createDATA(1, b'new-data'))
-        op, data, _ = peer.recv_op()
+        peer.send(TFTPHelper.createDATA(1, b"new-data"))
+        _op, data, _ = peer.recv_op()
         assert TFTPHelper.get_opcode(data) == proto.OP_ACK
-    assert target.read_bytes() == b'new-data'
+    assert target.read_bytes() == b"new-data"
 
 
 def test_wrq_retry_after_option_error(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
     srv = running_server(root)
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createWRQ(
-            'retry.bin', 'octet', {proto.TFTP_OPTION_BLKSIZE: '1'}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createWRQ("retry.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: "1"})
+        )
         op, data, _ = peer.recv_op()
         assert op == proto.OP_ERROR
-        assert TFTPHelper.parseERROR(data[2:])[0] == \
-            proto.ERROR_OPTION_NEGOCIATION
+        assert TFTPHelper.parseERROR(data[2:])[0] == proto.ERROR_OPTION_NEGOCIATION
         # Retry same filename without invalid options.
-        peer.send(TFTPHelper.createWRQ('retry.bin', 'octet', {}))
+        peer.send(TFTPHelper.createWRQ("retry.bin", "octet", {}))
         op, data, _ = peer.recv_op()
         assert op == proto.OP_ACK
-        peer.send(TFTPHelper.createDATA(1, b'ok'))
+        peer.send(TFTPHelper.createDATA(1, b"ok"))
         op, data, _ = peer.recv_op()
         assert TFTPHelper.get_opcode(data) == proto.OP_ACK
-    assert (root / 'retry.bin').read_bytes() == b'ok'
+    assert (root / "retry.bin").read_bytes() == b"ok"
 
 
 def test_duplicate_ack_does_not_advance_issue30(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    payload = b'0' * 8 + b'1' * 8 + b'2' * 8
-    (root / 'file.bin').write_bytes(payload)
+    payload = b"0" * 8 + b"1" * 8 + b"2" * 8
+    (root / "file.bin").write_bytes(payload)
     srv = running_server(root)
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createRRQ(
-            'file.bin', 'octet', {proto.TFTP_OPTION_BLKSIZE: 8}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ("file.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 8})
+        )
         op, data, _ = peer.recv_op()
         assert op == proto.OP_OACK
         peer.send(TFTPHelper.createACK(0))
 
         op, data, _ = peer.recv_op()
         num, chunk = TFTPHelper.parseDATA(data[2:])
-        assert num == 1 and chunk == b'0' * 8
+        assert num == 1 and chunk == b"0" * 8
         peer.send(TFTPHelper.createACK(1))
 
         # Server sends block 2; pretend the client missed it and ACKs 1
         # again.  The server must retransmit block 2, not send block 3.
         op, data, _ = peer.recv_op()
         num, chunk = TFTPHelper.parseDATA(data[2:])
-        assert num == 2 and chunk == b'1' * 8
+        assert num == 2 and chunk == b"1" * 8
         peer.send(TFTPHelper.createACK(1))
         op, data, _ = peer.recv_op()
         assert op == proto.OP_DATA
         num, chunk = TFTPHelper.parseDATA(data[2:])
-        assert num == 2 and chunk == b'1' * 8
+        assert num == 2 and chunk == b"1" * 8
 
         peer.send(TFTPHelper.createACK(2))
         op, data, _ = peer.recv_op()
         num, chunk = TFTPHelper.parseDATA(data[2:])
-        assert num == 3 and chunk == b'2' * 8
+        assert num == 3 and chunk == b"2" * 8
         peer.send(TFTPHelper.createACK(3))
 
 
 def test_server_retransmits_on_timeout(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    (root / 'file.bin').write_bytes(b'01234567')
+    (root / "file.bin").write_bytes(b"01234567")
     srv = running_server(root, retransmit_timeout=0.05, max_retries=5)
 
     with RawPeer(timeout=1.0) as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createRRQ(
-            'file.bin', 'octet', {proto.TFTP_OPTION_BLKSIZE: 8}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ("file.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 8})
+        )
         op, data, _ = peer.recv_op()
         assert op == proto.OP_OACK
         peer.send(TFTPHelper.createACK(0))
@@ -532,19 +566,19 @@ def test_server_retransmits_on_timeout(running_server, tmp_path):
         peer.send(TFTPHelper.createACK(1))
         op, data, _ = peer.recv_op()
         num, chunk = TFTPHelper.parseDATA(data[2:])
-        assert num == 2 and chunk == b''
+        assert num == 2 and chunk == b""
 
 
 def test_duplicate_initial_request_retransmits_response(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    payload = b'0123456789' * 60
-    (root / 'file.bin').write_bytes(payload)
+    payload = b"0123456789" * 60
+    (root / "file.bin").write_bytes(payload)
     srv = running_server(root)
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        request = TFTPHelper.createRRQ('file.bin', 'octet', {})
+        peer.server = ("127.0.0.1", srv.port)
+        request = TFTPHelper.createRRQ("file.bin", "octet", {})
         peer.send(request)
         op, first, _ = peer.recv_op()
         assert op == proto.OP_DATA
@@ -563,43 +597,47 @@ def test_duplicate_initial_request_retransmits_response(running_server, tmp_path
 
 
 def test_dynamic_file_handler(running_server, tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    (root / 'static.txt').write_bytes(b'static')
+    (root / "static.txt").write_bytes(b"static")
 
     calls = []
 
     def handler(filename):
         calls.append(filename)
-        if filename == 'bytes.bin':
-            return b'hello dynamic'
-        if filename == 'stream.txt':
-            return io.BytesIO(b'stream data')
-        if filename == 'tuple.bin':
-            return io.BytesIO(b'tuple data'), 10
-        if filename == 'bytes_tuple.bin':
-            return b'bt', 2
-        if filename == 'empty.bin':
-            return b''
-        if filename == 'static.txt':
-            raise AssertionError('dynamic handler called for static file')
-        if filename == 'missing':
+        if filename == "bytes.bin":
+            return b"hello dynamic"
+        if filename == "stream.txt":
+            return io.BytesIO(b"stream data")
+        if filename == "tuple.bin":
+            return io.BytesIO(b"tuple data"), 10
+        if filename == "bytes_tuple.bin":
+            return b"bt", 2
+        if filename == "empty.bin":
+            return b""
+        if filename == "static.txt":
+            raise AssertionError("dynamic handler called for static file")
+        if filename == "missing":
             raise FileNotFoundError(filename)
-        if filename == 'denied':
+        if filename == "denied":
             raise PermissionError(filename)
-        raise RuntimeError('boom')
+        raise RuntimeError("boom")
 
     srv = running_server(root, dynamic_file_handler=handler)
 
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createRRQ(
-            'bytes.bin', 'octet',
-            {proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_TSIZE: 0}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ(
+                "bytes.bin",
+                "octet",
+                {proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_TSIZE: 0},
+            )
+        )
         op, data, _ = peer.recv_op()
         assert op == proto.OP_OACK
         oack = TFTPHelper.parseOACK(data[2:])
-        assert oack['tsize'] == str(len(b'hello dynamic'))
+        assert oack["tsize"] == str(len(b"hello dynamic"))
         peer.send(TFTPHelper.createACK(0))
         received = bytearray()
         while True:
@@ -609,23 +647,23 @@ def test_dynamic_file_handler(running_server, tmp_path):
             peer.send(TFTPHelper.createACK(num))
             if len(chunk) < 8:
                 break
-        assert bytes(received) == b'hello dynamic'
+        assert bytes(received) == b"hello dynamic"
 
-    assert raw_download(srv.port, 'stream.txt') == b'stream data'
-    assert raw_download(srv.port, 'tuple.bin') == b'tuple data'
-    assert raw_download(srv.port, 'bytes_tuple.bin') == b'bt'
-    assert raw_download(srv.port, 'empty.bin') == b''
-    assert raw_download(srv.port, 'static.txt') == b'static'
+    assert raw_download(srv.port, "stream.txt") == b"stream data"
+    assert raw_download(srv.port, "tuple.bin") == b"tuple data"
+    assert raw_download(srv.port, "bytes_tuple.bin") == b"bt"
+    assert raw_download(srv.port, "empty.bin") == b""
+    assert raw_download(srv.port, "static.txt") == b"static"
 
     expected_errors = {
-        'missing': proto.ERROR_FILE_NOT_FOUND,
-        'denied': proto.ERROR_ACCESS_VIOLATION,
-        'boom': proto.ERROR_UNDEF,
+        "missing": proto.ERROR_FILE_NOT_FOUND,
+        "denied": proto.ERROR_ACCESS_VIOLATION,
+        "boom": proto.ERROR_UNDEF,
     }
     for name, expected in expected_errors.items():
         with RawPeer() as peer:
-            peer.server = ('127.0.0.1', srv.port)
-            peer.send(TFTPHelper.createRRQ(name, 'octet', {}))
+            peer.server = ("127.0.0.1", srv.port)
+            peer.send(TFTPHelper.createRRQ(name, "octet", {}))
             op, data, _ = peer.recv_op()
             assert op == proto.OP_ERROR
             code, _ = TFTPHelper.parseERROR(data[2:])
@@ -634,27 +672,28 @@ def test_dynamic_file_handler(running_server, tmp_path):
     # Out-of-jail requests are rejected before reaching the handler.
     calls_before = len(calls)
     with RawPeer() as peer:
-        peer.server = ('127.0.0.1', srv.port)
-        peer.send(TFTPHelper.createRRQ('../secret', 'octet', {}))
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createRRQ("../secret", "octet", {}))
         op, data, _ = peer.recv_op()
         assert op == proto.OP_ERROR
     assert len(calls) == calls_before
 
 
-def test_large_transfer_no_recursion_or_message_too_long(
-        running_server, tmp_path):
+def test_large_transfer_no_recursion_or_message_too_long(running_server, tmp_path):
     from ptftplib import TFTPClient
-    root = tmp_path / 'root'
+
+    root = tmp_path / "root"
     root.mkdir()
-    payload = (bytes(range(256)) * 400)  # ~100 KiB
-    (root / 'big.bin').write_bytes(payload)
+    payload = bytes(range(256)) * 400  # ~100 KiB
+    (root / "big.bin").write_bytes(payload)
     srv = running_server(root)
 
-    with TFTPClient(('127.0.0.1', srv.port),
-                    {proto.TFTP_OPTION_BLKSIZE: 1400,
-                     proto.TFTP_OPTION_WINDOWSIZE: 32},
-                    timeout=1.0) as client:
-        data = client.get_to_memory('big.bin')
+    with TFTPClient(
+        ("127.0.0.1", srv.port),
+        {proto.TFTP_OPTION_BLKSIZE: 1400, proto.TFTP_OPTION_WINDOWSIZE: 32},
+        timeout=1.0,
+    ) as client:
+        data = client.get_to_memory("big.bin")
     assert data == payload
     assert data.success
 
@@ -665,44 +704,47 @@ def test_get_max_udp_datagram_size_portable(monkeypatch, capsys):
     assert 512 <= size <= 65507
 
     monkeypatch.setattr(
-        tftpserver.subprocess, 'check_output',
-        lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError('sysctl')))
+        tftpserver.subprocess,
+        "check_output",
+        lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("sysctl")),
+    )
     assert 512 <= get_max_udp_datagram_size() <= 65507
-    assert capsys.readouterr().err == ''
+    assert capsys.readouterr().err == ""
 
     def bad_exit(*args, **kwargs):
-        raise subprocess.CalledProcessError(1, ['sysctl'])
+        raise subprocess.CalledProcessError(1, ["sysctl"])
 
-    monkeypatch.setattr(tftpserver.subprocess, 'check_output', bad_exit)
+    monkeypatch.setattr(tftpserver.subprocess, "check_output", bad_exit)
     assert 512 <= get_max_udp_datagram_size() <= 65507
 
     monkeypatch.setattr(
-        tftpserver.subprocess, 'check_output',
-        lambda *a, **kw: b'1024\n')
+        tftpserver.subprocess, "check_output", lambda *a, **kw: b"1024\n"
+    )
     assert get_max_udp_datagram_size() == 1024
 
     monkeypatch.setattr(
-        tftpserver.subprocess, 'check_output',
-        lambda *a, **kw: b'garbage')
+        tftpserver.subprocess, "check_output", lambda *a, **kw: b"garbage"
+    )
     assert 512 <= get_max_udp_datagram_size() <= 65507
 
 
 def test_get_ip_config_for_iface_and_config_error(tmp_path):
-    assert get_ip_config_for_iface('127.0.0.1') == ('127.0.0.1', None)
-    assert get_ip_config_for_iface('0.0.0.0')[0] == '0.0.0.0'
-    ip, _mask = get_ip_config_for_iface('localhost')
-    assert ip.startswith('127.')
+    assert get_ip_config_for_iface("127.0.0.1") == ("127.0.0.1", None)
+    assert get_ip_config_for_iface("0.0.0.0")[0] == "0.0.0.0"
+    ip, _mask = get_ip_config_for_iface("localhost")
+    assert ip.startswith("127.")
     with pytest.raises(TFTPServerConfigurationError):
-        get_ip_config_for_iface('definitely-not-a-real-interface.invalid')
+        get_ip_config_for_iface("definitely-not-a-real-interface.invalid")
     with pytest.raises(TFTPServerConfigurationError):
-        TFTPServer('127.0.0.1', str(tmp_path / 'missing-root'), port=0)
+        TFTPServer("127.0.0.1", str(tmp_path / "missing-root"), port=0)
 
 
 def test_server_lifecycle_and_notification_callbacks(tmp_path):
     from ptftplib import TFTPClient
-    root = tmp_path / 'root'
+
+    root = tmp_path / "root"
     root.mkdir()
-    (root / 'f.txt').write_bytes(b'hello')
+    (root / "f.txt").write_bytes(b"hello")
     events = []
 
     def record(kind):
@@ -714,17 +756,17 @@ def test_server_lifecycle_and_notification_callbacks(tmp_path):
         notify.TRANSFER_FAILED: record(notify.TRANSFER_FAILED),
     }
     handlers_before = len(tftpserver.l.handlers)
-    srv = TFTPServer('127.0.0.1', str(root), port=0,
-                     notification_callbacks=callbacks)
+    srv = TFTPServer("127.0.0.1", str(root), port=0, notification_callbacks=callbacks)
     with srv:
         assert srv.port > 0
         thread = srv.start()
         assert thread.is_alive()
-        with TFTPClient(('127.0.0.1', srv.port), timeout=0.5) as client:
-            assert client.get_to_memory('f.txt') == b'hello'
+        with TFTPClient(("127.0.0.1", srv.port), timeout=0.5) as client:
+            assert client.get_to_memory("f.txt") == b"hello"
         assert any(e[0] == notify.TRANSFER_STARTED for e in events)
-        assert wait_until(lambda: any(
-            e[0] == notify.TRANSFER_COMPLETED for e in events))
+        assert wait_until(
+            lambda: any(e[0] == notify.TRANSFER_COMPLETED for e in events)
+        )
         srv.shutdown()
         thread.join(timeout=2)
         assert not thread.is_alive()

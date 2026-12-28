@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# coding=utf-8
 
 # Author:     Maxime Petazzoni
 #             maxime.petazzoni@bulix.org
@@ -47,18 +46,16 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 
-from . import notify
-from . import proto
-from . import state
+from . import notify, proto, state
 
-l = notify.getLogger('tftp')
+l = notify.getLogger("tftp")
 
 # UDP datagram size
-_UDP_TRANSFER_SIZE = 2 ** 16
+_UDP_TRANSFER_SIZE = 2**16
 
 _PTFTP_DEFAULT_PORT = 69
-_PTFTP_DEFAULT_HOST = 'localhost'
-_PTFTP_DEFAULT_MODE = 'octet'
+_PTFTP_DEFAULT_HOST = "localhost"
+_PTFTP_DEFAULT_MODE = "octet"
 
 _PTFTP_DEFAULT_OPTS = {
     proto.TFTP_OPTION_BLKSIZE: proto.TFTP_LAN_PACKET_SIZE,
@@ -73,8 +70,9 @@ _PTFTP_RFC1350_OPTS = {
 @dataclass
 class TransferResult:
     """Result information returned by the programmatic client API."""
+
     success: bool
-    filename: str = ''
+    filename: str = ""
     bytes_transferred: int = 0
     error: str = None
     error_code: int = None
@@ -107,7 +105,7 @@ class TFTPTransferError(OSError):
 class TransferBytes(bytes):
     """Bytes result with the TransferResult attached as ``.result``."""
 
-    def __new__(cls, data=b'', result=None):
+    def __new__(cls, data=b"", result=None):
         obj = super().__new__(cls, data)
         obj.result = result
         return obj
@@ -214,9 +212,17 @@ class TFTPClient:
 
     PTFTP_STATE = None
 
-    def __init__(self, peer, opts=None, mode='octet', rfc1350=False,
-                 notification_callbacks=None, timeout=None, retries=5,
-                 verbose=False):
+    def __init__(
+        self,
+        peer,
+        opts=None,
+        mode="octet",
+        rfc1350=False,
+        notification_callbacks=None,
+        timeout=None,
+        retries=5,
+        verbose=False,
+    ):
         """
         Initializes the TFTP client.
 
@@ -245,8 +251,8 @@ class TFTPClient:
         self.rfc1350 = rfc1350
         self.verbose = verbose
         self.timeout = float(
-            timeout if timeout is not None
-            else state.STATE_RETRANSMIT_TIMEOUT)
+            timeout if timeout is not None else state.STATE_RETRANSMIT_TIMEOUT
+        )
         self.retries = int(retries)
         self.sock = None
         self._peer_ip = None
@@ -259,7 +265,7 @@ class TFTPClient:
 
         if rfc1350:
             self.opts = dict(_PTFTP_RFC1350_OPTS)
-            self._log('Running in RFC1350 compliance mode.')
+            self._log("Running in RFC1350 compliance mode.")
         else:
             if not opts:
                 self.opts = dict(_PTFTP_DEFAULT_OPTS)
@@ -267,8 +273,9 @@ class TFTPClient:
                 self.opts = dict(opts)
             # This one is mandatory
             if proto.TFTP_OPTION_BLKSIZE not in self.opts:
-                self.opts[proto.TFTP_OPTION_BLKSIZE] = \
-                    _PTFTP_DEFAULT_OPTS[proto.TFTP_OPTION_BLKSIZE]
+                self.opts[proto.TFTP_OPTION_BLKSIZE] = _PTFTP_DEFAULT_OPTS[
+                    proto.TFTP_OPTION_BLKSIZE
+                ]
 
     def _log(self, message):
         if self.verbose:
@@ -286,11 +293,11 @@ class TFTPClient:
             return self
         self.sock = UDPMessageSocket()
         self.sock.settimeout(self.timeout)
-        if self._notification_callbacks and \
-                self._notification_handler is None:
+        if self._notification_callbacks and self._notification_handler is None:
             self._notification_handler = notify.CallbackEngine.install(
-                l, self._notification_callbacks)
-        self._log('Connected to {}:{}.'.format(self.peer[0], self.peer[1]))
+                l, self._notification_callbacks
+            )
+        self._log(f"Connected to {self.peer[0]}:{self.peer[1]}.")
         return self
 
     def _ensure_socket(self):
@@ -320,10 +327,9 @@ class TFTPClient:
     def _resolve_peer(self):
         if self._peer_ip is None:
             host, port = self.peer
-            infos = socket.getaddrinfo(
-                host, port, socket.AF_INET, socket.SOCK_DGRAM)
+            infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
             if not infos:
-                raise OSError('Unable to resolve {}'.format(host))
+                raise OSError(f"Unable to resolve {host}")
             self._peer_ip = infos[0][4][0]
         return self._peer_ip, int(self.peer[1])
 
@@ -332,8 +338,7 @@ class TFTPClient:
             return {}
         opts = dict(self.opts)
         if proto.TFTP_OPTION_BLKSIZE not in opts:
-            opts[proto.TFTP_OPTION_BLKSIZE] = \
-                proto.TFTP_DEFAULT_PACKET_SIZE
+            opts[proto.TFTP_OPTION_BLKSIZE] = proto.TFTP_DEFAULT_PACKET_SIZE
         if op == proto.OP_RRQ:
             opts[proto.TFTP_OPTION_TSIZE] = 0
         else:
@@ -381,16 +386,16 @@ class TFTPClient:
         try:
             self.sock.send(initial_packet, (peer_ip, peer_port))
         except OSError as exc:
-            self._set_error(str(exc), getattr(exc, 'errno', None))
+            self._set_error(str(exc), getattr(exc, "errno", None))
             peer_state.state = state.STATE_ERROR
             return
 
         while not peer_state.done:
             try:
                 request, addr = self.sock.recvfrom()
-            except socket.timeout:
+            except TimeoutError:
                 if self._retries_used >= self.retries:
-                    self._set_error('Connection timed out.')
+                    self._set_error("Connection timed out.")
                     peer_state.state = state.STATE_ERROR
                     break
                 self._retries_used += 1
@@ -399,36 +404,33 @@ class TFTPClient:
                 else:
                     target = (peer_ip, peer_port)
                 try:
-                    self._send_packets(
-                        self._retransmit_packets(peer_state), target)
+                    self._send_packets(self._retransmit_packets(peer_state), target)
                 except OSError as exc:
-                    self._set_error(str(exc), getattr(exc, 'errno', None))
+                    self._set_error(str(exc), getattr(exc, "errno", None))
                     peer_state.state = state.STATE_ERROR
                     break
                 continue
             except OSError as exc:
-                self._set_error(str(exc), getattr(exc, 'errno', None))
+                self._set_error(str(exc), getattr(exc, "errno", None))
                 peer_state.state = state.STATE_ERROR
                 break
 
             # Validate the source TID: initial responses may come from a
             # server-chosen port, subsequent packets must match it exactly.
             if addr[0] != peer_ip or (
-                    peer_state.tid is not None and
-                    addr[1] != peer_state.tid):
+                peer_state.tid is not None and addr[1] != peer_state.tid
+            ):
                 try:
                     self.sock.send(
-                        proto.TFTPHelper.createERROR(
-                            proto.ERROR_UNKNOWN_ID),
-                        addr)
+                        proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID), addr
+                    )
                 except OSError:
                     pass
                 continue
 
             if peer_state.tid is None:
                 peer_state.tid = addr[1]
-                self._log('Communicating with {}:{}.'.format(
-                    self.peer[0], peer_state.tid))
+                self._log(f"Communicating with {self.peer[0]}:{peer_state.tid}.")
 
             self._retries_used = 0
             response = self._process_packet(peer_state, request)
@@ -437,7 +439,7 @@ class TFTPClient:
                 try:
                     self._send_packets(response, target)
                 except OSError as exc:
-                    self._set_error(str(exc), getattr(exc, 'errno', None))
+                    self._set_error(str(exc), getattr(exc, "errno", None))
                     peer_state.state = state.STATE_ERROR
                     break
 
@@ -453,26 +455,29 @@ class TFTPClient:
             return None
 
         if not opcode:
-            self._set_error('Invalid TFTP packet.', proto.ERROR_ILLEGAL_OP)
+            self._set_error("Invalid TFTP packet.", proto.ERROR_ILLEGAL_OP)
             return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
         if opcode not in proto.TFTP_OPS:
             self._set_error(
-                'Unknown or unsupported operation %d!' % opcode,
-                proto.ERROR_ILLEGAL_OP)
+                f"Unknown or unsupported operation {opcode}!", proto.ERROR_ILLEGAL_OP
+            )
             return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
 
-        handler = getattr(self, 'serve' + proto.TFTP_OPS[opcode], None)
+        handler = getattr(self, "serve" + proto.TFTP_OPS[opcode], None)
         if handler is None:
-            self._set_error('Operation not supported.')
-            return [proto.TFTPHelper.createERROR(
-                proto.ERROR_UNDEF, 'Operation not supported.')]
+            self._set_error("Operation not supported.")
+            return [
+                proto.TFTPHelper.createERROR(
+                    proto.ERROR_UNDEF, "Operation not supported."
+                )
+            ]
 
         try:
             return handler(opcode, request[2:])
         except SyntaxError:
             return None
         except Exception as exc:  # noqa: BLE001 - protocol errors must not crash
-            l.exception('Error processing TFTP packet')
+            l.exception("Error processing TFTP packet")
             self._set_error(str(exc))
             peer_state.state = state.STATE_ERROR
             return None
@@ -486,7 +491,7 @@ class TFTPClient:
             while True:
                 print()
                 try:
-                    command = input('tftp> ')
+                    command = input("tftp> ")
                 except EOFError:
                     print()
                     break
@@ -495,22 +500,22 @@ class TFTPClient:
                     continue
 
                 cmd_parts = command.split()
-                if cmd_parts[0] in ('?', 'help'):
+                if cmd_parts[0] in ("?", "help"):
                     self.usage()
-                elif cmd_parts[0] in ('g', 'get'):
+                elif cmd_parts[0] in ("g", "get"):
                     self.get(cmd_parts[1:])
-                elif cmd_parts[0] in ('p', 'put'):
+                elif cmd_parts[0] in ("p", "put"):
                     self.put(cmd_parts[1:])
-                elif cmd_parts[0] in ('q', 'quit'):
+                elif cmd_parts[0] in ("q", "quit"):
                     break
-                elif cmd_parts[0] in ('m', 'mode'):
+                elif cmd_parts[0] in ("m", "mode"):
                     self.mode(cmd_parts[1:])
-                elif cmd_parts[0] in ('b', 'blksize'):
+                elif cmd_parts[0] in ("b", "blksize"):
                     self.blksize(cmd_parts[1:])
-                elif cmd_parts[0] in ('w', 'windowsize'):
+                elif cmd_parts[0] in ("w", "windowsize"):
                     self.windowsize(cmd_parts[1:])
                 else:
-                    print('Unrecognized command. Try help.')
+                    print("Unrecognized command. Try help.")
         finally:
             self.finish()
 
@@ -518,17 +523,17 @@ class TFTPClient:
         """
         Display the client help to the user.
         """
-        print('Available commands:')
+        print("Available commands:")
         print()
-        print('?  help                  Display help')
-        print('q  quit                  Quit the TFTP client')
-        print('m  mode [newmode]        Display or change transfer mode')
-        print('b  blksize [newsize]     Display or change the transfer block size')
-        print('w  windowsize [newsize]  Display or change the transfer window size')
+        print("?  help                  Display help")
+        print("q  quit                  Quit the TFTP client")
+        print("m  mode [newmode]        Display or change transfer mode")
+        print("b  blksize [newsize]     Display or change the transfer block size")
+        print("w  windowsize [newsize]  Display or change the transfer window size")
         print()
-        print('g  get [-f] <filename>   Get <filename> from server.')
-        print('                         (use -f to overwrite local file)')
-        print('p  put <filename>        Push <filename> to the server')
+        print("g  get [-f] <filename>   Get <filename> from server.")
+        print("                         (use -f to overwrite local file)")
+        print("p  put <filename>        Push <filename> to the server")
         print()
 
     def serveOACK(self, op, request):
@@ -543,28 +548,27 @@ class TFTPClient:
             return proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID)
 
         if any(opt not in proto.TFTP_OPTIONS for opt in opts):
-            self._set_error('Unsupported option in OACK.',
-                            proto.ERROR_OPTION_NEGOCIATION)
+            self._set_error(
+                "Unsupported option in OACK.", proto.ERROR_OPTION_NEGOCIATION
+            )
             peer_state.state = state.STATE_ERROR
             peer_state.error = proto.ERROR_OPTION_NEGOCIATION
-            return proto.TFTPHelper.createERROR(
-                proto.ERROR_OPTION_NEGOCIATION)
+            return proto.TFTPHelper.createERROR(proto.ERROR_OPTION_NEGOCIATION)
 
         parsed = proto.TFTPHelper.parse_options(opts)
         if parsed is None:
-            self._set_error('Transfer options parsing failed.',
-                            proto.ERROR_OPTION_NEGOCIATION)
+            self._set_error(
+                "Transfer options parsing failed.", proto.ERROR_OPTION_NEGOCIATION
+            )
             peer_state.state = state.STATE_ERROR
             peer_state.error = proto.ERROR_OPTION_NEGOCIATION
-            return proto.TFTPHelper.createERROR(
-                proto.ERROR_OPTION_NEGOCIATION)
+            return proto.TFTPHelper.createERROR(proto.ERROR_OPTION_NEGOCIATION)
 
         peer_state.set_opts(parsed)
         self.negotiated_opts = dict(parsed)
         if proto.TFTP_OPTION_TIMEOUT in parsed:
             try:
-                self.timeout = max(0.01, float(
-                    parsed[proto.TFTP_OPTION_TIMEOUT]))
+                self.timeout = max(0.01, float(parsed[proto.TFTP_OPTION_TIMEOUT]))
                 if self.sock is not None:
                     self.sock.settimeout(self.timeout)
             except (TypeError, ValueError, OSError):
@@ -596,10 +600,11 @@ class TFTPClient:
         if not peer_state:
             return proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID)
 
-        if peer_state.op != proto.OP_WRQ or \
-                peer_state.state not in (state.STATE_SEND,
-                                         state.STATE_SEND_LAST):
-            self._set_error('Unexpected ACK!', proto.ERROR_ILLEGAL_OP)
+        if peer_state.op != proto.OP_WRQ or peer_state.state not in (
+            state.STATE_SEND,
+            state.STATE_SEND_LAST,
+        ):
+            self._set_error("Unexpected ACK!", proto.ERROR_ILLEGAL_OP)
             peer_state.state = state.STATE_ERROR
             peer_state.error = proto.ERROR_ILLEGAL_OP
             return proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)
@@ -607,10 +612,11 @@ class TFTPClient:
         packets = peer_state.ack_received(num)
         if peer_state.state == state.STATE_ERROR:
             self._set_error(
-                'Got ACK with incoherent data packet number.',
-                peer_state.error)
-            return packets or [proto.TFTPHelper.createERROR(
-                peer_state.error or proto.ERROR_ILLEGAL_OP)]
+                "Got ACK with incoherent data packet number.", peer_state.error
+            )
+            return packets or [
+                proto.TFTPHelper.createERROR(peer_state.error or proto.ERROR_ILLEGAL_OP)
+            ]
         if peer_state.done:
             return None
         return packets
@@ -626,28 +632,31 @@ class TFTPClient:
         if not peer_state:
             return proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID)
 
-        if peer_state.op != proto.OP_RRQ or \
-                peer_state.state != state.STATE_RECV:
-            self._set_error('Unexpected DATA!', proto.ERROR_ILLEGAL_OP)
+        if peer_state.op != proto.OP_RRQ or peer_state.state != state.STATE_RECV:
+            self._set_error("Unexpected DATA!", proto.ERROR_ILLEGAL_OP)
             peer_state.state = state.STATE_ERROR
             peer_state.error = proto.ERROR_ILLEGAL_OP
             return proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)
 
-        blksize = int(peer_state.opts.get(
-            proto.TFTP_OPTION_BLKSIZE, proto.TFTP_DEFAULT_PACKET_SIZE))
+        blksize = int(
+            peer_state.opts.get(
+                proto.TFTP_OPTION_BLKSIZE, proto.TFTP_DEFAULT_PACKET_SIZE
+            )
+        )
         if len(data) > blksize:
-            self._set_error('Data packet too large.',
-                            proto.ERROR_ILLEGAL_OP)
+            self._set_error("Data packet too large.", proto.ERROR_ILLEGAL_OP)
             peer_state.state = state.STATE_ERROR
             peer_state.error = proto.ERROR_ILLEGAL_OP
             return proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)
 
         packets = peer_state.handle_data(num, data)
         if peer_state.state == state.STATE_ERROR:
-            self._set_error('Error receiving data.',
-                            peer_state.error or proto.ERROR_UNDEF)
-            return packets or [proto.TFTPHelper.createERROR(
-                peer_state.error or proto.ERROR_UNDEF)]
+            self._set_error(
+                "Error receiving data.", peer_state.error or proto.ERROR_UNDEF
+            )
+            return packets or [
+                proto.TFTPHelper.createERROR(peer_state.error or proto.ERROR_UNDEF)
+            ]
         return packets
 
     def serveERROR(self, op, request):
@@ -655,16 +664,17 @@ class TFTPClient:
         try:
             errno_, errmsg = proto.TFTPHelper.parseERROR(request)
         except SyntaxError:
-            return None
+            return
 
         peer_state = self.PTFTP_STATE
         message = errmsg or proto.TFTP_ERRORS.get(
-            errno_, proto.TFTP_ERRORS[proto.ERROR_UNDEF])
+            errno_, proto.TFTP_ERRORS[proto.ERROR_UNDEF]
+        )
         self._set_error(message, errno_)
         if peer_state is not None:
             peer_state.state = state.STATE_ERROR
             peer_state.error = errno_
-        return None
+        return
 
     # ------------------------------------------------------------------
     # High-level library API
@@ -672,8 +682,8 @@ class TFTPClient:
 
     def _download_to_file(self, remote, fileobj):
         peer_state = state.TFTPState(
-            self.peer, proto.OP_RRQ, '', remote, self.transfer_mode,
-            not self.rfc1350)
+            self.peer, proto.OP_RRQ, "", remote, self.transfer_mode, not self.rfc1350
+        )
         peer_state.file = fileobj
         peer_state.owns_file = False
         peer_state.filesize = 0
@@ -682,8 +692,7 @@ class TFTPClient:
         peer_state.state = state.STATE_RECV
 
         opts = self._request_opts(proto.OP_RRQ)
-        request = proto.TFTPHelper.createRRQ(
-            remote, self.transfer_mode, opts)
+        request = proto.TFTPHelper.createRRQ(remote, self.transfer_mode, opts)
         start = time.time()
         self._run_transfer(peer_state, request)
         self.transfer_time = time.time() - start
@@ -694,9 +703,9 @@ class TFTPClient:
             if isinstance(self.error, tuple) and self.error[1]:
                 error = self.error[1]
             elif self.error:
-                error = 'Transfer failed.'
+                error = "Transfer failed."
             else:
-                error = 'Transfer incomplete.'
+                error = "Transfer incomplete."
         result = TransferResult(
             success=success,
             filename=remote,
@@ -706,11 +715,11 @@ class TFTPClient:
             elapsed=self.transfer_time,
             options=dict(peer_state.opts),
             peer=self.peer,
-            direction='get')
+            direction="get",
+        )
         return result
 
-    def get_file(self, remote_filename, local_path=None, overwrite=False,
-                 fileobj=None):
+    def get_file(self, remote_filename, local_path=None, overwrite=False, fileobj=None):
         """Download a remote file into a local path or file-like object.
 
         Returns a TransferResult.  Caller-provided file objects are never
@@ -719,8 +728,7 @@ class TFTPClient:
         """
         remote = str(remote_filename)
 
-        if fileobj is None and local_path is not None and \
-                hasattr(local_path, 'write'):
+        if fileobj is None and local_path is not None and hasattr(local_path, "write"):
             fileobj = local_path
             local_path = None
 
@@ -729,31 +737,34 @@ class TFTPClient:
             return result
 
         if local_path is None:
-            local_path = os.path.basename(
-                remote.replace('\\', '/').rstrip('/')) or remote
+            local_path = (
+                os.path.basename(remote.replace("\\", "/").rstrip("/")) or remote
+            )
         local_path = os.fspath(local_path)
 
         if os.path.exists(local_path) and not overwrite:
             return TransferResult(
                 success=False,
                 filename=remote,
-                error='local file {} already exists'.format(local_path),
+                error=f"local file {local_path} already exists",
                 peer=self.peer,
-                direction='get')
+                direction="get",
+            )
 
-        target_dir = os.path.dirname(os.path.abspath(local_path)) or '.'
+        target_dir = os.path.dirname(os.path.abspath(local_path)) or "."
         if not os.path.isdir(target_dir):
             return TransferResult(
                 success=False,
                 filename=remote,
-                error='local directory does not exist: {}'.format(
-                    target_dir),
+                error=f"local directory does not exist: {target_dir}",
                 peer=self.peer,
-                direction='get')
+                direction="get",
+            )
 
         try:
-            tmp = tempfile.NamedTemporaryFile(
-                mode='w+b', delete=False, dir=target_dir)
+            tmp = tempfile.NamedTemporaryFile(  # noqa: SIM115 - closed in finally
+                mode="w+b", delete=False, dir=target_dir
+            )
         except OSError as exc:
             return TransferResult(
                 success=False,
@@ -761,7 +772,8 @@ class TFTPClient:
                 error=os.strerror(exc.errno) if exc.errno else str(exc),
                 error_code=exc.errno,
                 peer=self.peer,
-                direction='get')
+                direction="get",
+            )
 
         tmp_name = tmp.name
         try:
@@ -796,13 +808,14 @@ class TFTPClient:
                 elapsed=result.elapsed,
                 options=result.options,
                 peer=self.peer,
-                direction='get')
+                direction="get",
+            )
         return result
 
     def _upload_from_file(self, remote, fileobj, size):
         peer_state = state.TFTPState(
-            self.peer, proto.OP_WRQ, '', remote, self.transfer_mode,
-            not self.rfc1350)
+            self.peer, proto.OP_WRQ, "", remote, self.transfer_mode, not self.rfc1350
+        )
         peer_state.file = fileobj
         peer_state.owns_file = False
         peer_state.filesize = int(size)
@@ -811,8 +824,7 @@ class TFTPClient:
         peer_state.state = state.STATE_SEND
 
         opts = self._request_opts(proto.OP_WRQ, size=size)
-        request = proto.TFTPHelper.createWRQ(
-            remote, self.transfer_mode, opts)
+        request = proto.TFTPHelper.createWRQ(remote, self.transfer_mode, opts)
         start = time.time()
         self._run_transfer(peer_state, request)
         self.transfer_time = time.time() - start
@@ -823,9 +835,9 @@ class TFTPClient:
             if isinstance(self.error, tuple) and self.error[1]:
                 error = self.error[1]
             elif self.error:
-                error = 'Transfer failed.'
+                error = "Transfer failed."
             else:
-                error = 'Transfer incomplete.'
+                error = "Transfer incomplete."
         return TransferResult(
             success=success,
             filename=remote,
@@ -835,7 +847,8 @@ class TFTPClient:
             elapsed=self.transfer_time,
             options=dict(peer_state.opts),
             peer=self.peer,
-            direction='put')
+            direction="put",
+        )
 
     @staticmethod
     def _fileobj_size_and_rewind(fileobj):
@@ -847,7 +860,7 @@ class TFTPClient:
         except (OSError, AttributeError, io.UnsupportedOperation):
             data = fileobj.read()
             if isinstance(data, str):
-                data = data.encode('utf-8')
+                data = data.encode("utf-8")
             return io.BytesIO(data), len(data)
 
     def put_file(self, local_path=None, remote_filename=None, fileobj=None):
@@ -857,25 +870,28 @@ class TFTPClient:
         TransferResult.
         """
         owned = None
-        if fileobj is None and local_path is not None and \
-                hasattr(local_path, 'read'):
+        if fileobj is None and local_path is not None and hasattr(local_path, "read"):
             fileobj = local_path
             local_path = None
         if fileobj is None:
             if local_path is None:
                 return TransferResult(
                     success=False,
-                    error='local file required',
-                    peer=self.peer, direction='put')
+                    error="local file required",
+                    peer=self.peer,
+                    direction="put",
+                )
             try:
-                fileobj = open(local_path, 'rb')
+                fileobj = open(local_path, "rb")  # noqa: SIM115 - closed in finally
             except OSError as exc:
                 return TransferResult(
                     success=False,
                     filename=str(local_path),
                     error=os.strerror(exc.errno) if exc.errno else str(exc),
                     error_code=exc.errno,
-                    peer=self.peer, direction='put')
+                    peer=self.peer,
+                    direction="put",
+                )
             owned = fileobj
             try:
                 size = os.fstat(fileobj.fileno()).st_size
@@ -894,11 +910,11 @@ class TFTPClient:
             if local_path is not None:
                 remote = os.path.basename(str(local_path))
             else:
-                name = getattr(fileobj, 'name', None)
+                name = getattr(fileobj, "name", None)
                 if isinstance(name, str):
                     remote = os.path.basename(name)
                 else:
-                    remote = 'upload'
+                    remote = "upload"
         else:
             remote = str(remote_filename)
 
@@ -926,11 +942,11 @@ class TFTPClient:
         result.data = data
         if not result.success and raise_on_error:
             raise TFTPTransferError(
-                result.error or 'Transfer failed.', result.error_code)
+                result.error or "Transfer failed.", result.error_code
+            )
         return TransferBytes(data, result)
 
-    def put_from_memory(self, data, filename=None, remote=None,
-                        raise_on_error=False):
+    def put_from_memory(self, data, filename=None, remote=None, raise_on_error=False):
         """Upload bytes, bytearray, memoryview or a file-like object.
 
         Accepts either (data, filename) or, for convenience, (filename, data)
@@ -939,150 +955,160 @@ class TFTPClient:
         if filename is None and remote is not None:
             filename = remote
         if isinstance(data, str) and isinstance(
-                filename, (bytes, bytearray, memoryview)):
+            filename, (bytes, bytearray, memoryview)
+        ):
             data, filename = filename, data
 
         if filename is None:
             result = TransferResult(
-                success=False, error='remote filename required',
-                peer=self.peer, direction='put')
+                success=False,
+                error="remote filename required",
+                peer=self.peer,
+                direction="put",
+            )
         else:
             if isinstance(data, str):
-                data = data.encode('utf-8')
-            if hasattr(data, 'read'):
-                result = self.put_file(
-                    fileobj=data, remote_filename=str(filename))
+                data = data.encode("utf-8")
+            if hasattr(data, "read"):
+                result = self.put_file(fileobj=data, remote_filename=str(filename))
             else:
                 buf = io.BytesIO(bytes(data))
-                result = self.put_file(
-                    fileobj=buf, remote_filename=str(filename))
+                result = self.put_file(fileobj=buf, remote_filename=str(filename))
 
         if not result.success and raise_on_error:
             raise TFTPTransferError(
-                result.error or 'Transfer failed.', result.error_code)
+                result.error or "Transfer failed.", result.error_code
+            )
         return result
 
     def get(self, filename, local_path=None, overwrite=False, fileobj=None):
         """Programmatic get, or legacy CLI get when given an argument list."""
         if isinstance(filename, (list, tuple)):
             return self._cli_get(filename)
-        return self.get_file(filename, local_path, overwrite=overwrite,
-                             fileobj=fileobj)
+        return self.get_file(filename, local_path, overwrite=overwrite, fileobj=fileobj)
 
     def put(self, filename, remote=None, fileobj=None):
         """Programmatic put, or legacy CLI put when given an argument list."""
         if isinstance(filename, (list, tuple)):
             return self._cli_put(filename)
         if fileobj is not None and remote is None:
-            return self.put_file(fileobj=fileobj,
-                                 remote_filename=str(filename))
+            return self.put_file(fileobj=fileobj, remote_filename=str(filename))
         return self.put_file(filename, remote, fileobj=fileobj)
 
     def _cli_get(self, args):
         if len(args) < 1 or len(args) > 2:
-            print('Usage: get [-f] <filename>')
+            print("Usage: get [-f] <filename>")
             return False
 
         filepath = args[0]
         overwrite = False
         if len(args) == 2:
             filepath = args[1]
-            if args[0] == '-f':
+            if args[0] == "-f":
                 overwrite = True
 
         (_, filename) = os.path.split(filepath)
 
         if not overwrite and os.path.exists(filename):
-            print('Error: local file {} already exists!'.format(filename))
-            print('Use get -f to overwrite the local file.')
+            print(f"Error: local file {filename} already exists!")
+            print("Use get -f to overwrite the local file.")
             return False
 
-        print('Retrieving "%s" from the remote host...' % filename)
+        print(f'Retrieving "{filename}" from the remote host...')
         result = self.get_file(filepath, filename, overwrite=overwrite)
 
         if not result.success:
             if result.error:
-                print('Error: {}'.format(result.error))
+                print(f"Error: {result.error}")
             return False
 
-        print('Transfer complete, {} bytes ({:.2f} kB/s)'
-              .format(result.bytes_transferred,
-                      self.__get_speed(result.bytes_transferred,
-                                       result.elapsed)))
+        print(
+            f"Transfer complete, {result.bytes_transferred} bytes ({self.__get_speed(result.bytes_transferred, result.elapsed):.2f} kB/s)"
+        )
         return True
 
     def _cli_put(self, args):
         if len(args) != 1:
-            print('Usage: put <filename>')
+            print("Usage: put <filename>")
             return False
 
         filepath = args[0]
-        print('Pushing "%s" to the remote host...' % filepath)
+        print(f'Pushing "{filepath}" to the remote host...')
         result = self.put_file(filepath, remote_filename=filepath)
 
         if not result.success:
             if result.error:
-                print('Error: {}'.format(result.error))
+                print(f"Error: {result.error}")
             return False
 
-        print('Transfer complete, {} bytes ({:.2f} kB/s)'
-              .format(result.bytes_transferred,
-                      self.__get_speed(result.bytes_transferred,
-                                       result.elapsed)))
+        print(
+            f"Transfer complete, {result.bytes_transferred} bytes ({self.__get_speed(result.bytes_transferred, result.elapsed):.2f} kB/s)"
+        )
         return True
 
     def mode(self, args):
         if len(args) > 1:
-            print('Usage: mode [newmode]')
+            print("Usage: mode [newmode]")
             return
 
         if not len(args):
-            print('Current transfer mode: {}.'.format(self.transfer_mode))
-            print('Available transfer modes: {}'
-                  .format(', '.join(sorted(proto.TFTP_MODES))))
+            print(f"Current transfer mode: {self.transfer_mode}.")
+            print(
+                "Available transfer modes: {}".format(
+                    ", ".join(sorted(proto.TFTP_MODES))
+                )
+            )
             return
 
         if args[0].lower() in proto.TFTP_MODES:
             self.transfer_mode = args[0].lower()
-            print('Mode set to {}.'.format(self.transfer_mode))
+            print(f"Mode set to {self.transfer_mode}.")
         else:
-            print('Unknown transfer mode, use one of: {}'
-                  .format(', '.join(sorted(proto.TFTP_MODES))))
+            print(
+                "Unknown transfer mode, use one of: {}".format(
+                    ", ".join(sorted(proto.TFTP_MODES))
+                )
+            )
 
     def blksize(self, args):
         if len(args) > 1:
-            print('Usage: blksize [newsize]')
+            print("Usage: blksize [newsize]")
             return
 
         if not len(args):
-            print('Current block size: {} byte(s).'
-                  .format(self.opts[proto.TFTP_OPTION_BLKSIZE]))
+            print(
+                f"Current block size: {self.opts[proto.TFTP_OPTION_BLKSIZE]} byte(s)."
+            )
             return
 
         try:
             self.opts[proto.TFTP_OPTION_BLKSIZE] = int(args[0])
-            print('Block size set to {} byte(s).'
-                  .format(self.opts[proto.TFTP_OPTION_BLKSIZE]))
+            print(f"Block size set to {self.opts[proto.TFTP_OPTION_BLKSIZE]} byte(s).")
         except ValueError:
-            print('Block size must be a number!')
+            print("Block size must be a number!")
 
     def windowsize(self, args):
         if len(args) > 1:
-            print('Usage: windowsize [newsize]')
+            print("Usage: windowsize [newsize]")
             return
 
         if not len(args):
-            print('Current window size: {} packet(s).'
-                  .format(self.opts.get(proto.TFTP_OPTION_WINDOWSIZE,
-                                        proto.TFTP_DEFAULT_WINDOW_SIZE)))
+            print(
+                "Current window size: {} packet(s).".format(
+                    self.opts.get(
+                        proto.TFTP_OPTION_WINDOWSIZE, proto.TFTP_DEFAULT_WINDOW_SIZE
+                    )
+                )
+            )
             return
 
         try:
             self.opts[proto.TFTP_OPTION_WINDOWSIZE] = int(args[0])
-            print('Window size set to {} packet(s).'
-                  .format(self.opts[proto.TFTP_OPTION_WINDOWSIZE]))
+            print(
+                f"Window size set to {self.opts[proto.TFTP_OPTION_WINDOWSIZE]} packet(s)."
+            )
         except ValueError:
-            print('Window size must be a number!')
+            print("Window size must be a number!")
 
     def __get_speed(self, filesize, elapsed):
         if elapsed <= 0:
@@ -1090,72 +1116,114 @@ class TFTPClient:
         return filesize / 1024.0 / elapsed
 
 
-def client(host=_PTFTP_DEFAULT_HOST, port=_PTFTP_DEFAULT_PORT, exts=None,
-           mode=_PTFTP_DEFAULT_MODE, rfc1350=False, **kwargs):
+def client(
+    host=_PTFTP_DEFAULT_HOST,
+    port=_PTFTP_DEFAULT_PORT,
+    exts=None,
+    mode=_PTFTP_DEFAULT_MODE,
+    rfc1350=False,
+    **kwargs,
+):
     """Convenience factory returning a TFTPClient for host/port."""
-    return TFTPClient((host, port), opts=exts, mode=mode, rfc1350=rfc1350,
-                      **kwargs)
+    return TFTPClient((host, port), opts=exts, mode=mode, rfc1350=rfc1350, **kwargs)
 
 
 def usage():
-    print('usage: %s [options]' % sys.argv[0])
+    print(f"usage: {sys.argv[0]} [options]")
     print()
-    print('  -?    --help           Get help')
-    print('  -h    --host <host>    Set TFTP server (default: %s)'
-          % _PTFTP_DEFAULT_HOST)
-    print('  -p    --port <port>    Define the port to connect to '
-          '(default: %d)' % _PTFTP_DEFAULT_PORT)
-    print('  -m    --mode <mode>    Set transfer mode (default: %s)'
-          % _PTFTP_DEFAULT_MODE)
-    print('                         Must be one of:',
-          ', '.join(sorted(proto.TFTP_MODES)))
+    print("  -?    --help           Get help")
+    print(f"  -h    --host <host>    Set TFTP server (default: {_PTFTP_DEFAULT_HOST})")
+    print(
+        "  -p    --port <port>    Define the port to connect to "
+        f"(default: {_PTFTP_DEFAULT_PORT})"
+    )
+    print(
+        f"  -m    --mode <mode>    Set transfer mode (default: {_PTFTP_DEFAULT_MODE})"
+    )
+    print(
+        "                         Must be one of:", ", ".join(sorted(proto.TFTP_MODES))
+    )
     print()
-    print('Available extra options (using the TFTP option extension protocol):')
-    print('  -b    --blksize <n>    Set transfer block size '
-          '(default: %d bytes)' % proto.TFTP_LAN_PACKET_SIZE)
-    print('                         Must be between %d and %d'
-          % (proto.TFTP_BLKSIZE_MIN, proto.TFTP_BLKSIZE_MAX))
-    print('  -w    --windowsize <n> Set streaming window size '
-          '(default: %d)' % proto.TFTP_LAN_WINDOW_SIZE)
-    print('                         Must be between %d and %d'
-          % (proto.TFTP_WINDOWSIZE_MIN, proto.TFTP_WINDOWSIZE_MAX))
+    print("Available extra options (using the TFTP option extension protocol):")
+    print(
+        "  -b    --blksize <n>    Set transfer block size "
+        f"(default: {proto.TFTP_LAN_PACKET_SIZE} bytes)"
+    )
+    print(
+        f"                         Must be between {proto.TFTP_BLKSIZE_MIN} and "
+        f"{proto.TFTP_BLKSIZE_MAX}"
+    )
+    print(
+        "  -w    --windowsize <n> Set streaming window size "
+        f"(default: {proto.TFTP_LAN_WINDOW_SIZE})"
+    )
+    print(
+        f"                         Must be between {proto.TFTP_WINDOWSIZE_MIN} and "
+        f"{proto.TFTP_WINDOWSIZE_MAX}"
+    )
     print()
-    print('To disable the use of TFTP extensions:')
-    print('  -r    --rfc1350        Strictly comply to the RFC1350 only '
-          '(no extensions)')
-    print('                         This will discard other TFTP option values.')
+    print("To disable the use of TFTP extensions:")
+    print(
+        "  -r    --rfc1350        Strictly comply to the RFC1350 only (no extensions)"
+    )
+    print("                         This will discard other TFTP option values.")
     print()
 
 
 def build_arg_parser():
     parser = argparse.ArgumentParser(
-        prog='ptftp', add_help=False,
-        usage='%(prog)s [options]',
-        description='ptftp, a pure-Python TFTP client.')
-    parser.add_argument('-?', '--help', action='help',
-                        help='Get help')
-    parser.add_argument('-h', '--host', default=_PTFTP_DEFAULT_HOST,
-                        metavar='<host>',
-                        help='Set TFTP server (default: %s)'
-                             % _PTFTP_DEFAULT_HOST)
-    parser.add_argument('-p', '--port', type=int, default=_PTFTP_DEFAULT_PORT,
-                        metavar='<port>',
-                        help='Define the port to connect to (default: %d)'
-                             % _PTFTP_DEFAULT_PORT)
-    parser.add_argument('-m', '--mode', default=_PTFTP_DEFAULT_MODE,
-                        choices=sorted(proto.TFTP_MODES), metavar='<mode>',
-                        help='Set transfer mode (default: %s)'
-                             % _PTFTP_DEFAULT_MODE)
-    parser.add_argument('-b', '--blksize', type=int, default=None,
-                        metavar='<n>',
-                        help='Set transfer block size (default: %d bytes)'
-                             % proto.TFTP_LAN_PACKET_SIZE)
-    parser.add_argument('-w', '--windowsize', type=int, default=None,
-                        metavar='<n>',
-                        help='Set streaming window size (default: %d)'
-                             % proto.TFTP_LAN_WINDOW_SIZE)
-    parser.add_argument('-r', '--rfc1350', action='store_true', default=False,
-                        help='Strictly comply to RFC1350 only (no extensions)')
+        prog="ptftp",
+        add_help=False,
+        usage="%(prog)s [options]",
+        description="ptftp, a pure-Python TFTP client.",
+    )
+    parser.add_argument("-?", "--help", action="help", help="Get help")
+    parser.add_argument(
+        "-h",
+        "--host",
+        default=_PTFTP_DEFAULT_HOST,
+        metavar="<host>",
+        help=f"Set TFTP server (default: {_PTFTP_DEFAULT_HOST})",
+    )
+    parser.add_argument(
+        "-p",
+        "--port",
+        type=int,
+        default=_PTFTP_DEFAULT_PORT,
+        metavar="<port>",
+        help=f"Define the port to connect to (default: {_PTFTP_DEFAULT_PORT})",
+    )
+    parser.add_argument(
+        "-m",
+        "--mode",
+        default=_PTFTP_DEFAULT_MODE,
+        choices=sorted(proto.TFTP_MODES),
+        metavar="<mode>",
+        help=f"Set transfer mode (default: {_PTFTP_DEFAULT_MODE})",
+    )
+    parser.add_argument(
+        "-b",
+        "--blksize",
+        type=int,
+        default=None,
+        metavar="<n>",
+        help=f"Set transfer block size (default: {proto.TFTP_LAN_PACKET_SIZE} bytes)",
+    )
+    parser.add_argument(
+        "-w",
+        "--windowsize",
+        type=int,
+        default=None,
+        metavar="<n>",
+        help=f"Set streaming window size (default: {proto.TFTP_LAN_WINDOW_SIZE})",
+    )
+    parser.add_argument(
+        "-r",
+        "--rfc1350",
+        action="store_true",
+        default=False,
+        help="Strictly comply to RFC1350 only (no extensions)",
+    )
     return parser
 
 
@@ -1168,28 +1236,35 @@ def main(argv=None):
 
     exts = {}
     if options.blksize is not None:
-        if not proto.TFTP_BLKSIZE_MIN <= options.blksize <= \
-                proto.TFTP_BLKSIZE_MAX:
-            print('Block size must be between %d and %d'
-                  % (proto.TFTP_BLKSIZE_MIN, proto.TFTP_BLKSIZE_MAX))
+        if not proto.TFTP_BLKSIZE_MIN <= options.blksize <= proto.TFTP_BLKSIZE_MAX:
+            print(
+                f"Block size must be between {proto.TFTP_BLKSIZE_MIN} and "
+                f"{proto.TFTP_BLKSIZE_MAX}"
+            )
             return 2
         exts[proto.TFTP_OPTION_BLKSIZE] = options.blksize
     if options.windowsize is not None:
-        if not proto.TFTP_WINDOWSIZE_MIN <= options.windowsize <= \
-                proto.TFTP_WINDOWSIZE_MAX:
-            print('Window size must be between %d and %d'
-                  % (proto.TFTP_WINDOWSIZE_MIN, proto.TFTP_WINDOWSIZE_MAX))
+        if (
+            not proto.TFTP_WINDOWSIZE_MIN
+            <= options.windowsize
+            <= proto.TFTP_WINDOWSIZE_MAX
+        ):
+            print(
+                f"Window size must be between {proto.TFTP_WINDOWSIZE_MIN} and "
+                f"{proto.TFTP_WINDOWSIZE_MAX}"
+            )
             return 2
         exts[proto.TFTP_OPTION_WINDOWSIZE] = options.windowsize
 
-    client_obj = TFTPClient((options.host, options.port), exts,
-                            options.mode, options.rfc1350, verbose=True)
+    client_obj = TFTPClient(
+        (options.host, options.port), exts, options.mode, options.rfc1350, verbose=True
+    )
     client_obj.serve_forever()
-    print('Goodbye.')
+    print("Goodbye.")
     return 0
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     try:
         sys.exit(main())
     except KeyboardInterrupt:

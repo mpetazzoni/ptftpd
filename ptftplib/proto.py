@@ -1,4 +1,3 @@
-# coding=utf-8
 # Author:     Maxime Petazzoni
 #             maxime.petazzoni@bulix.org
 #
@@ -29,7 +28,7 @@ import struct
 
 from . import notify
 
-l = notify.getLogger('tftp-proto')
+l = notify.getLogger("tftp-proto")
 
 _LOG_PROTO = False
 
@@ -81,12 +80,12 @@ OP_ERROR = 5
 OP_OACK = 6
 
 TFTP_OPS = {
-    OP_RRQ: 'RRQ',
-    OP_WRQ: 'WRQ',
-    OP_DATA: 'DATA',
-    OP_ACK: 'ACK',
-    OP_ERROR: 'ERROR',
-    OP_OACK: 'OACK',
+    OP_RRQ: "RRQ",
+    OP_WRQ: "WRQ",
+    OP_DATA: "DATA",
+    OP_ACK: "ACK",
+    OP_ERROR: "ERROR",
+    OP_OACK: "OACK",
 }
 
 # TFTP error codes
@@ -101,31 +100,31 @@ ERROR_NO_SUCH_USER = 7
 ERROR_OPTION_NEGOCIATION = 8
 
 TFTP_ERRORS = {
-    ERROR_UNDEF: 'Not defined, see error message (if any).',
-    ERROR_FILE_NOT_FOUND: 'File not found.',
-    ERROR_ACCESS_VIOLATION: 'Access violation.',
-    ERROR_DISK_FULL: 'Disk full or allocation exceeded.',
-    ERROR_ILLEGAL_OP: 'Illegal TFTP operation.',
-    ERROR_UNKNOWN_ID: 'Unknown transfer ID.',
-    ERROR_FILE_ALREADY_EXISTS: 'File already exists.',
-    ERROR_NO_SUCH_USER: 'No such user.',
-    ERROR_OPTION_NEGOCIATION: 'Option negociation failed',
+    ERROR_UNDEF: "Not defined, see error message (if any).",
+    ERROR_FILE_NOT_FOUND: "File not found.",
+    ERROR_ACCESS_VIOLATION: "Access violation.",
+    ERROR_DISK_FULL: "Disk full or allocation exceeded.",
+    ERROR_ILLEGAL_OP: "Illegal TFTP operation.",
+    ERROR_UNKNOWN_ID: "Unknown transfer ID.",
+    ERROR_FILE_ALREADY_EXISTS: "File already exists.",
+    ERROR_NO_SUCH_USER: "No such user.",
+    ERROR_OPTION_NEGOCIATION: "Option negociation failed",
 }
 
 # TFTP transfer modes (mail is deprecated as of RFC1350)
-TFTP_MODES = {'netascii', 'octet'}
+TFTP_MODES = {"netascii", "octet"}
 
 # Byte regexes for the simple netascii conversions.  The more complete
 # streaming conversions (which also handle CR NUL and CRLF split across
 # packet boundaries) live in state.py / the helpers below.
-NETASCII_TO_OCTET = re.compile(rb'\r\n')
-OCTET_TO_NETASCII = re.compile(rb'\r?\n')
+NETASCII_TO_OCTET = re.compile(rb"\r\n")
+OCTET_TO_NETASCII = re.compile(rb"\r?\n")
 
 # TFTP option names, as defined in RFC2348, RFC2349 and RFC7440
-TFTP_OPTION_BLKSIZE = 'blksize'
-TFTP_OPTION_TIMEOUT = 'timeout'
-TFTP_OPTION_TSIZE = 'tsize'
-TFTP_OPTION_WINDOWSIZE = 'windowsize'
+TFTP_OPTION_BLKSIZE = "blksize"
+TFTP_OPTION_TIMEOUT = "timeout"
+TFTP_OPTION_TSIZE = "tsize"
+TFTP_OPTION_WINDOWSIZE = "windowsize"
 
 TFTP_OPTIONS = {
     TFTP_OPTION_BLKSIZE,
@@ -146,7 +145,7 @@ TFTP_WINDOWSIZE_MAX = 65535
 
 def octet_to_netascii(data):
     """Convert octet data to netascii (complete buffer)."""
-    return data.replace(b'\r', b'\r\x00').replace(b'\n', b'\r\n')
+    return data.replace(b"\r", b"\r\x00").replace(b"\n", b"\r\n")
 
 
 def netascii_to_octet(data):
@@ -179,18 +178,18 @@ class TFTPHelper:
     @staticmethod
     def _create_request(opcode, filename, mode, opts):
         if not filename:
-            raise ValueError('empty filename')
+            raise ValueError("empty filename")
         if mode not in TFTP_MODES:
-            raise ValueError('unknown mode %s' % mode)
+            raise ValueError(f"unknown mode {mode}")
 
-        packet = struct.pack('!H', opcode)
-        packet += filename.encode('ascii') + b'\x00'
-        packet += mode.encode('ascii') + b'\x00'
+        packet = struct.pack("!H", opcode)
+        packet += filename.encode("ascii") + b"\x00"
+        packet += mode.encode("ascii") + b"\x00"
 
         if opts:
             for opt, val in opts.items():
-                packet += str(opt).encode('ascii') + b'\x00'
-                packet += str(val).encode('ascii') + b'\x00'
+                packet += str(opt).encode("ascii") + b"\x00"
+                packet += str(val).encode("ascii") + b"\x00"
         return packet
 
     @staticmethod
@@ -207,8 +206,13 @@ class TFTPHelper:
         """
 
         if _LOG_PROTO:
-            l.debug('  >   %s: %s (mode: %s, opts: %s)',
-                    TFTP_OPS[OP_RRQ], filename, mode, opts)
+            l.debug(
+                "  >   %s: %s (mode: %s, opts: %s)",
+                TFTP_OPS[OP_RRQ],
+                filename,
+                mode,
+                opts,
+            )
         return TFTPHelper._create_request(OP_RRQ, filename, mode, opts)
 
     @staticmethod
@@ -225,8 +229,13 @@ class TFTPHelper:
         """
 
         if _LOG_PROTO:
-            l.debug('  >   %s: %s (mode: %s, opts: %s)',
-                    TFTP_OPS[OP_WRQ], filename, mode, opts)
+            l.debug(
+                "  >   %s: %s (mode: %s, opts: %s)",
+                TFTP_OPS[OP_WRQ],
+                filename,
+                mode,
+                opts,
+            )
         return TFTPHelper._create_request(OP_WRQ, filename, mode, opts)
 
     @staticmethod
@@ -242,11 +251,11 @@ class TFTPHelper:
 
         if _LOG_PROTO:
             if num > 0:
-                l.debug('  >   %s: #%d', TFTP_OPS[OP_ACK], num)
+                l.debug("  >   %s: #%d", TFTP_OPS[OP_ACK], num)
             elif num == 0:
-                l.debug('  >   %s: Acknowledging transfer.', TFTP_OPS[OP_ACK])
+                l.debug("  >   %s: Acknowledging transfer.", TFTP_OPS[OP_ACK])
 
-        return struct.pack('!HH', OP_ACK, num)
+        return struct.pack("!HH", OP_ACK, num)
 
     @staticmethod
     def createERROR(errno, errmsg=None):
@@ -271,9 +280,12 @@ class TFTPHelper:
             error = errmsg
 
         if _LOG_PROTO:
-            l.debug('  > %s: %d %s', TFTP_OPS[OP_ERROR], errno, error)
-        return (struct.pack('!HH', OP_ERROR, errno) +
-                error.encode('ascii', 'replace') + b'\x00')
+            l.debug("  > %s: %d %s", TFTP_OPS[OP_ERROR], errno, error)
+        return (
+            struct.pack("!HH", OP_ERROR, errno)
+            + error.encode("ascii", "replace")
+            + b"\x00"
+        )
 
     @staticmethod
     def createDATA(num, data):
@@ -288,9 +300,8 @@ class TFTPHelper:
         """
 
         if _LOG_PROTO:
-            l.debug('  >  %s: #%d (%d bytes)', TFTP_OPS[OP_DATA], num,
-                    len(data))
-        return struct.pack('!HH', OP_DATA, num) + data
+            l.debug("  >  %s: #%d (%d bytes)", TFTP_OPS[OP_DATA], num, len(data))
+        return struct.pack("!HH", OP_DATA, num) + data
 
     @staticmethod
     def createOACK(opts):
@@ -304,46 +315,47 @@ class TFTPHelper:
         """
 
         if _LOG_PROTO:
-            l.debug('  >   %s: %s', TFTP_OPS[OP_OACK], opts)
+            l.debug("  >   %s: %s", TFTP_OPS[OP_OACK], opts)
 
         payload = bytearray()
         for opt, val in opts.items():
-            payload += str(opt).encode('ascii') + b'\x00'
-            payload += str(val).encode('ascii') + b'\x00'
-        return struct.pack('!H', OP_OACK) + bytes(payload)
+            payload += str(opt).encode("ascii") + b"\x00"
+            payload += str(val).encode("ascii") + b"\x00"
+        return struct.pack("!H", OP_OACK) + bytes(payload)
 
     @staticmethod
     def _parse_request(request, op):
-        if not request.endswith(b'\x00'):
-            raise SyntaxError('invalid request packet')
+        if not request.endswith(b"\x00"):
+            raise SyntaxError("invalid request packet")
 
-        packet = request.split(b'\x00')[:-1]
+        packet = request.split(b"\x00")[:-1]
         if len(packet) < 2 or len(packet) % 2 != 0:
-            raise SyntaxError('invalid request packet')
+            raise SyntaxError("invalid request packet")
 
         try:
-            filename = packet[0].decode('ascii')
-            mode = packet[1].decode('ascii').lower()
+            filename = packet[0].decode("ascii")
+            mode = packet[1].decode("ascii").lower()
             if not filename:
-                raise SyntaxError('invalid filename')
+                raise SyntaxError("invalid filename")
             if mode not in TFTP_MODES:
-                raise SyntaxError('unknown mode %s' % mode)
+                raise SyntaxError(f"unknown mode {mode}")
         except UnicodeDecodeError as exc:
-            raise SyntaxError('invalid request packet') from exc
+            raise SyntaxError("invalid request packet") from exc
 
         opts = {}
         for i in range(2, len(packet), 2):
             try:
-                opt = packet[i].decode('ascii').lower()
-                val = packet[i + 1].decode('ascii')
+                opt = packet[i].decode("ascii").lower()
+                val = packet[i + 1].decode("ascii")
             except UnicodeDecodeError as exc:
-                raise SyntaxError('invalid request option') from exc
+                raise SyntaxError("invalid request option") from exc
             if opt in TFTP_OPTIONS:
                 opts[opt] = val
 
         if _LOG_PROTO:
-            l.debug('  <   %s: %s (mode: %s, opts: %s)',
-                    TFTP_OPS[op], filename, mode, opts)
+            l.debug(
+                "  <   %s: %s (mode: %s, opts: %s)", TFTP_OPS[op], filename, mode, opts
+            )
         return filename, mode, opts
 
     @staticmethod
@@ -388,17 +400,17 @@ class TFTPHelper:
         """
 
         if len(request) != 2:
-            raise SyntaxError('invalid acknowledgment packet')
+            raise SyntaxError("invalid acknowledgment packet")
         try:
-            num = struct.unpack('!H', request)[0]
+            num = struct.unpack("!H", request)[0]
         except struct.error as exc:
-            raise SyntaxError('invalid acknowledgment packet') from exc
+            raise SyntaxError("invalid acknowledgment packet") from exc
 
         if _LOG_PROTO:
             if num > 0:
-                l.debug('  <   %s: #%d', TFTP_OPS[OP_ACK], num)
+                l.debug("  <   %s: #%d", TFTP_OPS[OP_ACK], num)
             elif num == 0:
-                l.debug('  <   %s: Transfer acknowledged.', TFTP_OPS[OP_ACK])
+                l.debug("  <   %s: Transfer acknowledged.", TFTP_OPS[OP_ACK])
 
         return num
 
@@ -417,17 +429,16 @@ class TFTPHelper:
         """
 
         if len(request) < 2:
-            raise SyntaxError('invalid data packet')
+            raise SyntaxError("invalid data packet")
         try:
-            num = struct.unpack('!H', request[:2])[0]
+            num = struct.unpack("!H", request[:2])[0]
         except struct.error as exc:
-            raise SyntaxError('invalid data packet') from exc
+            raise SyntaxError("invalid data packet") from exc
 
         data = request[2:]
 
         if _LOG_PROTO:
-            l.debug('  <  %s: #%d (%d bytes)',
-                    TFTP_OPS[OP_DATA], num, len(data))
+            l.debug("  <  %s: #%d (%d bytes)", TFTP_OPS[OP_DATA], num, len(data))
         return num, data
 
     @staticmethod
@@ -445,16 +456,16 @@ class TFTPHelper:
         """
 
         if len(request) < 2:
-            raise SyntaxError('invalid error packet')
+            raise SyntaxError("invalid error packet")
         try:
-            errno = struct.unpack('!H', request[:2])[0]
+            errno = struct.unpack("!H", request[:2])[0]
         except struct.error as exc:
-            raise SyntaxError('invalid error packet') from exc
-        raw_msg = request[2:].split(b'\x00')[0]
-        errmsg = raw_msg.decode('ascii', 'replace')
+            raise SyntaxError("invalid error packet") from exc
+        raw_msg = request[2:].split(b"\x00")[0]
+        errmsg = raw_msg.decode("ascii", "replace")
 
         if _LOG_PROTO:
-            l.debug('  < %s: %s', TFTP_OPS[OP_ERROR], errmsg)
+            l.debug("  < %s: %s", TFTP_OPS[OP_ERROR], errmsg)
         return errno, errmsg
 
     @staticmethod
@@ -468,23 +479,23 @@ class TFTPHelper:
           A dictionary of the acknowledged options.
         """
 
-        if not request.endswith(b'\x00'):
-            raise SyntaxError('invalid option packet')
-        packet = request.split(b'\x00')[:-1]
+        if not request.endswith(b"\x00"):
+            raise SyntaxError("invalid option packet")
+        packet = request.split(b"\x00")[:-1]
         if len(packet) % 2 != 0:
-            raise SyntaxError('invalid option packet')
+            raise SyntaxError("invalid option packet")
 
         opts = {}
         for i in range(0, len(packet), 2):
             try:
-                opt = packet[i].decode('ascii').lower()
-                val = packet[i + 1].decode('ascii')
+                opt = packet[i].decode("ascii").lower()
+                val = packet[i + 1].decode("ascii")
             except UnicodeDecodeError as exc:
-                raise SyntaxError('invalid option packet') from exc
+                raise SyntaxError("invalid option packet") from exc
             opts[opt] = val
 
         if _LOG_PROTO:
-            l.debug('  <  %s: %s', TFTP_OPS[OP_OACK], opts)
+            l.debug("  <  %s: %s", TFTP_OPS[OP_OACK], opts)
 
         return opts
 
@@ -492,11 +503,11 @@ class TFTPHelper:
     def get_opcode(data):
         if data:
             if len(data) < TFTP_OPCODE_LEN:
-                raise SyntaxError('invalid packet')
+                raise SyntaxError("invalid packet")
             try:
-                return struct.unpack('!H', data[:2])[0]
+                return struct.unpack("!H", data[:2])[0]
             except struct.error as exc:
-                raise SyntaxError('invalid packet') from exc
+                raise SyntaxError("invalid packet") from exc
         return None
 
     @staticmethod

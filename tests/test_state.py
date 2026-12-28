@@ -1,4 +1,3 @@
-# coding=utf-8
 """Unit tests for ptftplib.state (path jail, netascii, windowing, wrap)."""
 
 import io
@@ -9,8 +8,8 @@ from ptftplib import proto, state
 from ptftplib.proto import TFTPHelper
 
 
-def make_sender(data, blksize=8, windowsize=1, mode='octet'):
-    st = state.TFTPState(('127.0.0.1', 1), proto.OP_RRQ, '', 'src', mode)
+def make_sender(data, blksize=8, windowsize=1, mode="octet"):
+    st = state.TFTPState(("127.0.0.1", 1), proto.OP_RRQ, "", "src", mode)
     st.file = io.BytesIO(data)
     st.owns_file = False
     st.opts[proto.TFTP_OPTION_BLKSIZE] = blksize
@@ -21,8 +20,8 @@ def make_sender(data, blksize=8, windowsize=1, mode='octet'):
     return st
 
 
-def make_receiver(blksize=8, windowsize=1, mode='octet'):
-    st = state.TFTPState(('127.0.0.1', 2), proto.OP_WRQ, '', 'dst', mode)
+def make_receiver(blksize=8, windowsize=1, mode="octet"):
+    st = state.TFTPState(("127.0.0.1", 2), proto.OP_WRQ, "", "dst", mode)
     st.file = io.BytesIO()
     st.owns_file = False
     st.opts[proto.TFTP_OPTION_BLKSIZE] = blksize
@@ -33,7 +32,7 @@ def make_receiver(blksize=8, windowsize=1, mode='octet'):
     return st
 
 
-def simulate_transfer(data, blksize=8, windowsize=1, mode='octet'):
+def simulate_transfer(data, blksize=8, windowsize=1, mode="octet"):
     sender = make_sender(data, blksize, windowsize, mode)
     receiver = make_receiver(blksize, windowsize, mode)
     packets = sender.start_sending()
@@ -64,19 +63,23 @@ def simulate_transfer(data, blksize=8, windowsize=1, mode='octet'):
     return receiver.file.getvalue(), seen_blocks, sender, receiver
 
 
-@pytest.mark.parametrize('data', [
-    b'',
-    b'1',
-    b'12345678',
-    b'123456789',
-    b'A' * 1024,
-    bytes(range(256)) * 3,
-])
-@pytest.mark.parametrize('mode', ['octet', 'netascii'])
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"",
+        b"1",
+        b"12345678",
+        b"123456789",
+        b"A" * 1024,
+        bytes(range(256)) * 3,
+    ],
+)
+@pytest.mark.parametrize("mode", ["octet", "netascii"])
 def test_state_transfer_sizes_and_modes(data, mode):
     received, blocks, sender, receiver = simulate_transfer(
-        data, blksize=8, windowsize=3, mode=mode)
-    expected = proto.octet_to_netascii(data) if mode == 'netascii' else data
+        data, blksize=8, windowsize=3, mode=mode
+    )
+    expected = proto.octet_to_netascii(data) if mode == "netascii" else data
     # Receiver decodes back, so content matches the original.
     assert received == data
     assert receiver.done
@@ -88,9 +91,10 @@ def test_state_transfer_sizes_and_modes(data, mode):
 
 
 def test_exact_multiple_ends_with_empty_block():
-    data = b'B' * 16
-    received, blocks, sender, receiver = simulate_transfer(
-        data, blksize=8, windowsize=1)
+    data = b"B" * 16
+    received, blocks, sender, _receiver = simulate_transfer(
+        data, blksize=8, windowsize=1
+    )
     assert received == data
     assert blocks == [1, 2, 3]
     assert sender.total_packets == 3
@@ -101,7 +105,8 @@ def test_block_number_wraparound_crosses_16_bit_boundary():
     # crossing block 65535 -> 0 -> 1.
     data = (bytes(range(256)) * ((524293 // 256) + 1))[:524293]
     received, blocks, sender, receiver = simulate_transfer(
-        data, blksize=8, windowsize=256)
+        data, blksize=8, windowsize=256
+    )
     assert received == data
     assert len(blocks) == 65537
     assert blocks[0] == 1
@@ -113,7 +118,7 @@ def test_block_number_wraparound_crosses_16_bit_boundary():
 
 
 def test_duplicate_ack_retransmits_without_advancing():
-    sender = make_sender(b'A' * 40, blksize=8, windowsize=4)
+    sender = make_sender(b"A" * 40, blksize=8, windowsize=4)
     first = sender.start_sending()
     assert [TFTPHelper.parseDATA(p[2:])[0] for p in first] == [1, 2, 3, 4]
 
@@ -141,54 +146,54 @@ def test_duplicate_ack_retransmits_without_advancing():
 
 def test_duplicate_data_is_not_written_twice():
     receiver = make_receiver(blksize=4, windowsize=1)
-    ack = receiver.handle_data(1, b'abcd')
+    ack = receiver.handle_data(1, b"abcd")
     assert TFTPHelper.parseACK(ack[0][2:]) == 1
-    assert receiver.file.getvalue() == b'abcd'
+    assert receiver.file.getvalue() == b"abcd"
 
     # Duplicate of the acknowledged block: re-ACK the same block.
-    dup = receiver.handle_data(1, b'abcd')
+    dup = receiver.handle_data(1, b"abcd")
     assert TFTPHelper.parseACK(dup[0][2:]) == 1
-    assert receiver.file.getvalue() == b'abcd'
+    assert receiver.file.getvalue() == b"abcd"
 
     # Future/out-of-order block is ignored.
-    assert receiver.handle_data(3, b'ghij') == []
-    assert receiver.file.getvalue() == b'abcd'
+    assert receiver.handle_data(3, b"ghij") == []
+    assert receiver.file.getvalue() == b"abcd"
 
-    ack = receiver.handle_data(2, b'ef')
+    ack = receiver.handle_data(2, b"ef")
     assert TFTPHelper.parseACK(ack[0][2:]) == 2
     assert receiver.done
-    assert receiver.file.getvalue() == b'abcdef'
+    assert receiver.file.getvalue() == b"abcdef"
 
 
 def test_windowed_receiver_duplicate_ignored_during_partial_window():
     receiver = make_receiver(blksize=4, windowsize=4)
-    assert receiver.handle_data(1, b'aaaa') == []
-    assert receiver.handle_data(2, b'bbbb') == []
+    assert receiver.handle_data(1, b"aaaa") == []
+    assert receiver.handle_data(2, b"bbbb") == []
     # Duplicate of block 1 while the window is incomplete is ignored, not
     # ACKed with a partial/wrong number.
-    assert receiver.handle_data(1, b'aaaa') == []
-    assert receiver.file.getvalue() == b'aaaabbbb'
-    assert receiver.handle_data(3, b'cccc') == []
-    ack = receiver.handle_data(4, b'dddd')
+    assert receiver.handle_data(1, b"aaaa") == []
+    assert receiver.file.getvalue() == b"aaaabbbb"
+    assert receiver.handle_data(3, b"cccc") == []
+    ack = receiver.handle_data(4, b"dddd")
     assert TFTPHelper.parseACK(ack[0][2:]) == 4
-    assert receiver.file.getvalue() == b'aaaabbbbccccdddd'
+    assert receiver.file.getvalue() == b"aaaabbbbccccdddd"
 
 
 def test_netascii_crlf_split_across_packets_and_cr_nul():
-    raw = b'ab\r\ncd\r\x00ef\n'
-    receiver = make_receiver(blksize=2, windowsize=1, mode='netascii')
+    raw = b"ab\r\ncd\r\x00ef\n"
+    receiver = make_receiver(blksize=2, windowsize=1, mode="netascii")
     # Feed the wire bytes as 2-byte packets; CRLF and CR NUL are split
     # across several packet boundaries.
-    chunks = [raw[i:i + 2] for i in range(0, len(raw), 2)]
+    chunks = [raw[i : i + 2] for i in range(0, len(raw), 2)]
     for index, chunk in enumerate(chunks, start=1):
         receiver.handle_data(index, chunk)
     assert receiver.done
-    assert receiver.file.getvalue() == b'ab\ncd\ref\n'
+    assert receiver.file.getvalue() == b"ab\ncd\ref\n"
 
 
 def test_netascii_sender_encodes_across_block_boundaries():
-    original = b'line1\nline2\r\nend\r'
-    sender = make_sender(original, blksize=3, mode='netascii')
+    original = b"line1\nline2\r\nend\r"
+    sender = make_sender(original, blksize=3, mode="netascii")
     encoded = bytearray()
     packets = sender.start_sending()
     while True:
@@ -205,62 +210,73 @@ def test_netascii_sender_encodes_across_block_boundaries():
 
 
 def test_set_opts_tsize_zero_replaced_and_defaults():
-    st = state.TFTPState(('127.0.0.1', 1), proto.OP_RRQ, '', 'f', 'octet')
+    st = state.TFTPState(("127.0.0.1", 1), proto.OP_RRQ, "", "f", "octet")
     st.filesize = 1234
-    st.set_opts({proto.TFTP_OPTION_TSIZE: 0,
-                 proto.TFTP_OPTION_BLKSIZE: 64})
+    st.set_opts({proto.TFTP_OPTION_TSIZE: 0, proto.TFTP_OPTION_BLKSIZE: 64})
     assert st.opts[proto.TFTP_OPTION_TSIZE] == 1234
     assert st.opts[proto.TFTP_OPTION_BLKSIZE] == 64
     assert st.opts[proto.TFTP_OPTION_WINDOWSIZE] == 1
 
 
 def test_resolve_path_jail(tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    (root / 'sub').mkdir()
-    (root / 'sub' / 'file.txt').write_bytes(b'ok')
-    outside = tmp_path / 'secret.txt'
-    outside.write_bytes(b'secret')
+    (root / "sub").mkdir()
+    (root / "sub" / "file.txt").write_bytes(b"ok")
+    outside = tmp_path / "secret.txt"
+    outside.write_bytes(b"secret")
 
-    assert state.resolve_path(str(root), 'sub/file.txt') == str(
-        root.resolve() / 'sub' / 'file.txt')
+    assert state.resolve_path(str(root), "sub/file.txt") == str(
+        root.resolve() / "sub" / "file.txt"
+    )
     # Windows-style separators and leading slash are accepted in-jail.
-    assert state.resolve_path(str(root), 'sub\\file.txt') == str(
-        root.resolve() / 'sub' / 'file.txt')
-    assert state.resolve_path(str(root), '/sub/file.txt') == str(
-        root.resolve() / 'sub' / 'file.txt')
-    assert state.resolve_path(str(root), '\\sub\\file.txt') == str(
-        root.resolve() / 'sub' / 'file.txt')
+    assert state.resolve_path(str(root), "sub\\file.txt") == str(
+        root.resolve() / "sub" / "file.txt"
+    )
+    assert state.resolve_path(str(root), "/sub/file.txt") == str(
+        root.resolve() / "sub" / "file.txt"
+    )
+    assert state.resolve_path(str(root), "\\sub\\file.txt") == str(
+        root.resolve() / "sub" / "file.txt"
+    )
     # Leading-slash absolute-looking paths are treated as root-relative.
-    assert state.resolve_path(str(root), '/etc/passwd') == str(
-        root.resolve() / 'etc' / 'passwd')
+    assert state.resolve_path(str(root), "/etc/passwd") == str(
+        root.resolve() / "etc" / "passwd"
+    )
 
-    for bad in ['../secret.txt', '..\\secret.txt', 'sub/../../secret.txt',
-                'C:\\windows\\system32\\drivers\\etc\\hosts',
-                'C:relative', '..', 'a/../..', 'nul\x00byte']:
+    for bad in [
+        "../secret.txt",
+        "..\\secret.txt",
+        "sub/../../secret.txt",
+        "C:\\windows\\system32\\drivers\\etc\\hosts",
+        "C:relative",
+        "..",
+        "a/../..",
+        "nul\x00byte",
+    ]:
         with pytest.raises(ValueError):
             state.resolve_path(str(root), bad)
 
     # Symlink escape must be rejected.
-    link = root / 'escape'
+    link = root / "escape"
     link.symlink_to(outside)
     with pytest.raises(ValueError):
-        state.resolve_path(str(root), 'escape')
+        state.resolve_path(str(root), "escape")
 
     # Sibling-prefix path must be rejected (startswith jail escape).
-    evil_root = tmp_path / 'root-evil'
+    evil_root = tmp_path / "root-evil"
     evil_root.mkdir()
-    (evil_root / 'file.txt').write_bytes(b'evil')
+    (evil_root / "file.txt").write_bytes(b"evil")
     with pytest.raises(ValueError):
-        state.resolve_path(str(root), '../root-evil/file.txt')
+        state.resolve_path(str(root), "../root-evil/file.txt")
 
 
 def test_state_path_valid_flag(tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    st = state.TFTPState(('127.0.0.1', 1), proto.OP_RRQ, str(root),
-                         '../outside', 'octet')
+    st = state.TFTPState(
+        ("127.0.0.1", 1), proto.OP_RRQ, str(root), "../outside", "octet"
+    )
     assert not st.path_valid
-    ok = state.TFTPState(('127.0.0.1', 1), proto.OP_RRQ, str(root),
-                         'file', 'octet')
+    ok = state.TFTPState(("127.0.0.1", 1), proto.OP_RRQ, str(root), "file", "octet")
     assert ok.path_valid

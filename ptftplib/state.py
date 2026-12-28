@@ -1,4 +1,3 @@
-# coding=utf-8
 # Author:     Maxime Petazzoni
 #             maxime.petazzoni@bulix.org
 #
@@ -51,28 +50,28 @@ def resolve_path(root, filename):
       ValueError: if the resulting path is not inside root.
     """
 
-    if filename is None or '\x00' in filename:
-        raise ValueError('invalid path')
+    if filename is None or "\x00" in filename:
+        raise ValueError("invalid path")
 
     root_abs = os.path.realpath(os.path.abspath(root))
-    normalized = filename.replace('\\', '/')
+    normalized = filename.replace("\\", "/")
 
     # Reject Windows drive-letter paths (absolute or drive-relative); they
     # would escape the TFTP root on Windows, and are meaningless elsewhere.
-    if re.match(r'^[A-Za-z]:', normalized):
-        raise ValueError('absolute paths are not allowed')
+    if re.match(r"^[A-Za-z]:", normalized):
+        raise ValueError("absolute paths are not allowed")
 
-    normalized = normalized.lstrip('/')
+    normalized = normalized.lstrip("/")
     if not normalized:
-        raise ValueError('empty path')
+        raise ValueError("empty path")
 
     candidate = os.path.realpath(os.path.join(root_abs, normalized))
     try:
         common = os.path.commonpath([root_abs, candidate])
     except ValueError as exc:
-        raise ValueError('path outside of root') from exc
+        raise ValueError("path outside of root") from exc
     if common != root_abs:
-        raise ValueError('path outside of root')
+        raise ValueError("path outside of root")
     return candidate
 
 
@@ -102,34 +101,39 @@ class TFTPState:
           A new, initialized TFTPState object with the options parsed.
         """
 
-        (self.peer, self.op, self.path, self.filename, self.mode) = \
-            (peer, op, path, filename, mode)
+        (self.peer, self.op, self.path, self.filename, self.mode) = (
+            peer,
+            op,
+            path,
+            filename,
+            mode,
+        )
         self.path_valid = True
         if path:
             try:
                 self.filepath = resolve_path(path, filename)
             except ValueError:
                 self.path_valid = False
-                self.filepath = ''
+                self.filepath = ""
         else:
             self.filepath = filename
 
-        self.tid = None                     # Transfer ID
-        self.file = None                    # File object to read from or
-                                            # write to
-        self.owns_file = True               # Close self.file when done
-        self.remove_on_purge = False        # Delete self.filepath on purge
-        self.filesize = 0                   # File size in bytes
-        self.state = None                   # Current transaction state
-                                            # (send/recv/last/error)
-        self.done = False                   # Transaction complete flag
+        self.tid = None  # Transfer ID
+        self.file = None  # File object to read from or
+        # write to
+        self.owns_file = True  # Close self.file when done
+        self.remove_on_purge = False  # Delete self.filepath on purge
+        self.filesize = 0  # File size in bytes
+        self.state = None  # Current transaction state
+        # (send/recv/last/error)
+        self.done = False  # Transaction complete flag
 
         # Option defaults
         self.opts = {
             proto.TFTP_OPTION_BLKSIZE: proto.TFTP_DEFAULT_PACKET_SIZE,
             proto.TFTP_OPTION_WINDOWSIZE: proto.TFTP_DEFAULT_WINDOW_SIZE,
         }
-        self.oack_opts = None               # Options to echo in an OACK
+        self.oack_opts = None  # Options to echo in an OACK
 
         now = time.time()
         self.last_seen = now
@@ -137,30 +141,30 @@ class TFTPState:
         self.last_sent_time = None
         self.retransmit_count = 0
 
-        self.packetnum = None               # Current data packet number
-        self.last_acked = 0                 # Packet number of the last acked
-                                            # DATA packet
-        self.loop_packetnum = loop_packet   # Kept for compatibility
-        self.total_packets = 0              # Number of data packets sent
-                                            # or received
-        self.error = None                   # TFTP error code to send
+        self.packetnum = None  # Current data packet number
+        self.last_acked = 0  # Packet number of the last acked
+        # DATA packet
+        self.loop_packetnum = loop_packet  # Kept for compatibility
+        self.total_packets = 0  # Number of data packets sent
+        # or received
+        self.error = None  # TFTP error code to send
         self.data = None
-        self.tosend = b''
+        self.tosend = b""
 
         # Sender internals
         self._next_block = 1
         self._last_sent_block = 0
-        self._sent = []                     # [(blocknum, packet_bytes), ...]
+        self._sent = []  # [(blocknum, packet_bytes), ...]
         self._final_block = None
         self._eof = False
-        self._encode_pending = b''
+        self._encode_pending = b""
         self._dup_ack_retransmitted = False
 
         # Receiver internals
         self._ack_count = 0
         self._last_ack_sent = None
         self._last_received = None
-        self._decode_pending = b''
+        self._decode_pending = b""
         self._initial_response = None
         self.dally_until = None
 
@@ -174,25 +178,27 @@ class TFTPState:
         Returns a dictionary containing the host, port, file and state
         mappings.
         """
-        return {'host': self.peer[0],
-                'port': self.peer[1],
-                'tid': self.tid,
-                'file': self.filename,
-                'state': state}
+        return {
+            "host": self.peer[0],
+            "port": self.peer[1],
+            "tid": self.tid,
+            "file": self.filename,
+            "state": state,
+        }
 
     def __del__(self):
         try:
             self.close_file()
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 - best effort cleanup
             pass
 
     def __str__(self):
         op = proto.TFTP_OPS.get(self.op, self.op)
-        s = "TFTPState/%s for %s<%s>\n" % (op, self.peer, self.tid)
-        s += "  filepath: %s\n" % self.filepath
-        s += "  mode : %s\n" % self.mode
-        s += "  state: %s\n" % self.state
-        s += "  opts : %s\n" % self.opts
+        s = f"TFTPState/{op} for {self.peer}<{self.tid}>\n"
+        s += f"  filepath: {self.filepath}\n"
+        s += f"  mode : {self.mode}\n"
+        s += f"  state: {self.state}\n"
+        s += f"  opts : {self.opts}\n"
 
         return s
 
@@ -204,7 +210,7 @@ class TFTPState:
         if self.file is None or not self.owns_file:
             return
         try:
-            if not getattr(self.file, 'closed', False):
+            if not getattr(self.file, "closed", False):
                 self.file.close()
         except (AttributeError, OSError):
             pass
@@ -264,16 +270,16 @@ class TFTPState:
             return
 
         new_opts = dict(opts)
-        if proto.TFTP_OPTION_TSIZE in new_opts and \
-                new_opts[proto.TFTP_OPTION_TSIZE] == 0:
+        if (
+            proto.TFTP_OPTION_TSIZE in new_opts
+            and new_opts[proto.TFTP_OPTION_TSIZE] == 0
+        ):
             new_opts[proto.TFTP_OPTION_TSIZE] = self.filesize
 
         if proto.TFTP_OPTION_BLKSIZE not in new_opts:
-            new_opts[proto.TFTP_OPTION_BLKSIZE] = \
-                proto.TFTP_DEFAULT_PACKET_SIZE
+            new_opts[proto.TFTP_OPTION_BLKSIZE] = proto.TFTP_DEFAULT_PACKET_SIZE
         if proto.TFTP_OPTION_WINDOWSIZE not in new_opts:
-            new_opts[proto.TFTP_OPTION_WINDOWSIZE] = \
-                proto.TFTP_DEFAULT_WINDOW_SIZE
+            new_opts[proto.TFTP_OPTION_WINDOWSIZE] = proto.TFTP_DEFAULT_WINDOW_SIZE
 
         self.opts = new_opts
 
@@ -311,11 +317,11 @@ class TFTPState:
         return [proto.TFTPHelper.createERROR(code)]
 
     def _read_next_block(self, blksize):
-        if self.mode != 'netascii':
+        if self.mode != "netascii":
             return self.file.read(blksize)
 
         out = bytearray(self._encode_pending)
-        self._encode_pending = b''
+        self._encode_pending = b""
         while len(out) < blksize and not self._eof:
             chunk = self.file.read(max(blksize, 512))
             if not chunk:
@@ -330,10 +336,17 @@ class TFTPState:
         return bytes(out)
 
     def _fill_window(self):
-        blksize = int(self.opts.get(proto.TFTP_OPTION_BLKSIZE,
-                                    proto.TFTP_DEFAULT_PACKET_SIZE))
-        windowsize = max(1, int(self.opts.get(
-            proto.TFTP_OPTION_WINDOWSIZE, proto.TFTP_DEFAULT_WINDOW_SIZE)))
+        blksize = int(
+            self.opts.get(proto.TFTP_OPTION_BLKSIZE, proto.TFTP_DEFAULT_PACKET_SIZE)
+        )
+        windowsize = max(
+            1,
+            int(
+                self.opts.get(
+                    proto.TFTP_OPTION_WINDOWSIZE, proto.TFTP_DEFAULT_WINDOW_SIZE
+                )
+            ),
+        )
         packets = []
 
         if self._final_block is not None:
@@ -406,11 +419,14 @@ class TFTPState:
                 break
 
         if index is not None:
-            del self._sent[:index + 1]
+            del self._sent[: index + 1]
             self.last_acked = num
             self._dup_ack_retransmitted = False
-            if self._final_block is not None and \
-                    num == self._final_block and not self._sent:
+            if (
+                self._final_block is not None
+                and num == self._final_block
+                and not self._sent
+            ):
                 self.done = True
                 self.close_file()
                 return []
@@ -419,7 +435,7 @@ class TFTPState:
             return []
 
         # Not in the current window: duplicate old ACK?
-        is_duplicate = (num == self.last_acked)
+        is_duplicate = num == self.last_acked
         if not is_duplicate:
             diff = (num - self.last_acked) & proto.TFTP_PACKETNUM_MASK
             is_duplicate = diff >= _BLOCK_HALF
@@ -444,7 +460,7 @@ class TFTPState:
 
     def _decode_netascii_piece(self, data, final=False):
         buf = self._decode_pending + data
-        self._decode_pending = b''
+        self._decode_pending = b""
         out = bytearray()
         i = 0
         n = len(buf)
@@ -468,7 +484,7 @@ class TFTPState:
                     out.append(0x0D)
                     i += 1
                     continue
-                self._decode_pending = b'\r'
+                self._decode_pending = b"\r"
                 i += 1
                 break
             out.append(byte)
@@ -491,8 +507,9 @@ class TFTPState:
                 return [proto.TFTPHelper.createACK(num)]
             return []
 
-        blksize = int(self.opts.get(proto.TFTP_OPTION_BLKSIZE,
-                                    proto.TFTP_DEFAULT_PACKET_SIZE))
+        blksize = int(
+            self.opts.get(proto.TFTP_OPTION_BLKSIZE, proto.TFTP_DEFAULT_PACKET_SIZE)
+        )
         if len(data) > blksize:
             self.state = STATE_ERROR
             self.error = proto.ERROR_ILLEGAL_OP
@@ -508,7 +525,7 @@ class TFTPState:
             self.ping()
             self.data = data
             final = len(data) < blksize
-            if self.mode == 'netascii':
+            if self.mode == "netascii":
                 write_data = self._decode_netascii_piece(data, final=final)
             else:
                 write_data = data
@@ -526,9 +543,14 @@ class TFTPState:
             self.total_packets += 1
             self._last_received = num
             self._ack_count += 1
-            windowsize = max(1, int(self.opts.get(
-                proto.TFTP_OPTION_WINDOWSIZE,
-                proto.TFTP_DEFAULT_WINDOW_SIZE)))
+            windowsize = max(
+                1,
+                int(
+                    self.opts.get(
+                        proto.TFTP_OPTION_WINDOWSIZE, proto.TFTP_DEFAULT_WINDOW_SIZE
+                    )
+                ),
+            )
 
             if final:
                 self.packetnum = num
@@ -551,11 +573,13 @@ class TFTPState:
             # writing the data again.  Only re-send the ACK for the block
             # that was actually acknowledged (the end of the previous
             # window), to avoid ACK storms on window retransmissions.
-            if self._ack_count == 0 and self._last_ack_sent is not None \
-                    and num == self._last_ack_sent:
+            if (
+                self._ack_count == 0
+                and self._last_ack_sent is not None
+                and num == self._last_ack_sent
+            ):
                 return [proto.TFTPHelper.createACK(self._last_ack_sent)]
-            if self._last_received is None and \
-                    self._initial_response is not None:
+            if self._last_received is None and self._initial_response is not None:
                 return [self._initial_response]
             return []
 
@@ -578,8 +602,7 @@ class TFTPState:
             return []
         if self._last_ack_sent is not None:
             return [proto.TFTPHelper.createACK(self._last_ack_sent)]
-        if self._last_received is None and \
-                self._initial_response is not None:
+        if self._last_received is None and self._initial_response is not None:
             return [self._initial_response]
         return []
 

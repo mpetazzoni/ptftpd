@@ -1,4 +1,3 @@
-# coding=utf-8
 """Tests for the TFTP client, CLI and dropped/duplicated packet recovery."""
 
 import io
@@ -25,10 +24,10 @@ class UDPProxy:
         self.server_addr = server_addr
         self.rule = rule or (lambda direction, data: [data])
         self.front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.front.bind(('127.0.0.1', 0))
+        self.front.bind(("127.0.0.1", 0))
         self.front_port = self.front.getsockname()[1]
         self.back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.back.bind(('127.0.0.1', 0))
+        self.back.bind(("127.0.0.1", 0))
         self.client_addr = None
         self.seen = []
         self._stop = threading.Event()
@@ -40,19 +39,18 @@ class UDPProxy:
 
     def _run(self):
         while not self._stop.is_set():
-            ready, _, _ = select.select(
-                [self.front, self.back], [], [], 0.02)
+            ready, _, _ = select.select([self.front, self.back], [], [], 0.02)
             for sock in ready:
                 data, addr = sock.recvfrom(65535)
                 if sock is self.front:
                     self.client_addr = addr
-                    direction = 'c2s'
+                    direction = "c2s"
                     for packet in self.rule(direction, data):
                         self.back.sendto(packet, self.server_addr)
                 else:
                     if self.client_addr is None:
                         continue
-                    direction = 's2c'
+                    direction = "s2c"
                     for packet in self.rule(direction, data):
                         self.front.sendto(packet, self.client_addr)
                 self.seen.append((direction, data))
@@ -79,14 +77,17 @@ def opcode_and_block(data):
     return op, None
 
 
-def once_rule(direction_target, op_target, block_target, action='drop'):
-    state = {'fired': False}
+def once_rule(direction_target, op_target, block_target, action="drop"):
+    state = {"fired": False}
 
     def rule(direction, data):
-        if direction == direction_target and not state['fired'] and \
-                opcode_and_block(data) == (op_target, block_target):
-            state['fired'] = True
-            return [] if action == 'drop' else [data, data]
+        if (
+            direction == direction_target
+            and not state["fired"]
+            and opcode_and_block(data) == (op_target, block_target)
+        ):
+            state["fired"] = True
+            return [] if action == "drop" else [data, data]
         return [data]
 
     return rule
@@ -94,7 +95,7 @@ def once_rule(direction_target, op_target, block_target, action='drop'):
 
 @pytest.fixture
 def server(tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
     srv = tftpclient_server(root)
     yield srv, root
@@ -103,26 +104,28 @@ def server(tmp_path):
 
 def tftpclient_server(root, **kwargs):
     from ptftplib import TFTPServer
-    kwargs.setdefault('retransmit_timeout', 0.05)
-    kwargs.setdefault('max_retries', 20)
-    srv = TFTPServer('127.0.0.1', str(root), port=0, **kwargs)
+
+    kwargs.setdefault("retransmit_timeout", 0.05)
+    kwargs.setdefault("max_retries", 20)
+    srv = TFTPServer("127.0.0.1", str(root), port=0, **kwargs)
     srv.start()
     return srv
 
 
 def test_client_download_upload_paths_and_results(server, tmp_path):
     srv, root = server
-    payload = b'file content\n' * 100
-    (root / 'remote.bin').write_bytes(payload)
-    dest = tmp_path / 'local.bin'
+    payload = b"file content\n" * 100
+    (root / "remote.bin").write_bytes(payload)
+    dest = tmp_path / "local.bin"
 
-    with TFTPClient(('127.0.0.1', srv.port),
-                    {proto.TFTP_OPTION_BLKSIZE: 64,
-                     proto.TFTP_OPTION_WINDOWSIZE: 4},
-                    timeout=0.5) as client:
-        result = client.get_file('remote.bin', str(dest))
+    with TFTPClient(
+        ("127.0.0.1", srv.port),
+        {proto.TFTP_OPTION_BLKSIZE: 64, proto.TFTP_OPTION_WINDOWSIZE: 4},
+        timeout=0.5,
+    ) as client:
+        result = client.get_file("remote.bin", str(dest))
         assert result.success and result.ok
-        assert result.filename == 'remote.bin'
+        assert result.filename == "remote.bin"
         assert result.bytes_transferred == len(payload)
         assert result.filesize == len(payload)
         assert result.error is None
@@ -130,242 +133,261 @@ def test_client_download_upload_paths_and_results(server, tmp_path):
         assert result.elapsed >= 0
 
         # Existing local file is not overwritten unless requested.
-        dest.write_bytes(b'local')
-        refused = client.get_file('remote.bin', str(dest))
+        dest.write_bytes(b"local")
+        refused = client.get_file("remote.bin", str(dest))
         assert not refused.success
-        assert 'exists' in refused.error
-        assert dest.read_bytes() == b'local'
-        overwritten = client.get_file(
-            'remote.bin', str(dest), overwrite=True)
+        assert "exists" in refused.error
+        assert dest.read_bytes() == b"local"
+        overwritten = client.get_file("remote.bin", str(dest), overwrite=True)
         assert overwritten.success
         assert dest.read_bytes() == payload
 
         # Upload a local file.
-        upload = tmp_path / 'upload.txt'
-        upload.write_bytes(b'uploaded bytes')
-        put_result = client.put_file(str(upload), 'uploaded.txt')
+        upload = tmp_path / "upload.txt"
+        upload.write_bytes(b"uploaded bytes")
+        put_result = client.put_file(str(upload), "uploaded.txt")
         assert put_result.success
-        assert put_result.bytes_transferred == len(b'uploaded bytes')
-        assert (root / 'uploaded.txt').read_bytes() == b'uploaded bytes'
+        assert put_result.bytes_transferred == len(b"uploaded bytes")
+        assert (root / "uploaded.txt").read_bytes() == b"uploaded bytes"
 
         # Remote errors are returned as result info, not exceptions.
-        missing = client.get_file('nope.bin', str(tmp_path / 'nope.bin'))
+        missing = client.get_file("nope.bin", str(tmp_path / "nope.bin"))
         assert not missing.success
         assert missing.error_code == proto.ERROR_FILE_NOT_FOUND
         assert missing.error
 
-        refused_put = client.put_from_memory(b'x', 'uploaded.txt')
+        refused_put = client.put_from_memory(b"x", "uploaded.txt")
         assert not refused_put.success
         assert refused_put.error_code == proto.ERROR_FILE_ALREADY_EXISTS
 
 
 def test_client_memory_transfers_and_caller_fileobjects(server):
     srv, root = server
-    payload = b'memory payload' * 50
-    (root / 'm.bin').write_bytes(payload)
+    payload = b"memory payload" * 50
+    (root / "m.bin").write_bytes(payload)
 
-    with TFTPClient(('127.0.0.1', srv.port),
-                    {proto.TFTP_OPTION_BLKSIZE: 32,
-                     proto.TFTP_OPTION_WINDOWSIZE: 2},
-                    timeout=0.5) as client:
+    with TFTPClient(
+        ("127.0.0.1", srv.port),
+        {proto.TFTP_OPTION_BLKSIZE: 32, proto.TFTP_OPTION_WINDOWSIZE: 2},
+        timeout=0.5,
+    ) as client:
         buf = io.BytesIO()
-        result = client.get_file('m.bin', fileobj=buf)
+        result = client.get_file("m.bin", fileobj=buf)
         assert result.success
         assert not buf.closed
         assert buf.getvalue() == payload
 
-        data = client.get_to_memory('m.bin')
+        data = client.get_to_memory("m.bin")
         assert isinstance(data, TransferBytes)
         assert isinstance(data, bytes)
         assert data == payload
         assert data.success and data.filesize == len(payload)
         assert data.result.success
 
-        put_result = client.put_from_memory(payload, 'mem-up.bin')
+        put_result = client.put_from_memory(payload, "mem-up.bin")
         assert put_result.success
-        assert (root / 'mem-up.bin').read_bytes() == payload
+        assert (root / "mem-up.bin").read_bytes() == payload
 
         # Convenience reversed argument order for memory upload.
-        put_result = client.put_from_memory('mem-up2.bin', b'small')
+        put_result = client.put_from_memory("mem-up2.bin", b"small")
         assert put_result.success
-        assert (root / 'mem-up2.bin').read_bytes() == b'small'
+        assert (root / "mem-up2.bin").read_bytes() == b"small"
 
-        upload_buf = io.BytesIO(b'stream upload')
+        upload_buf = io.BytesIO(b"stream upload")
         put_result = client.put_file(
-            fileobj=upload_buf, remote_filename='stream-up.bin')
+            fileobj=upload_buf, remote_filename="stream-up.bin"
+        )
         assert put_result.success
         assert not upload_buf.closed
-        assert (root / 'stream-up.bin').read_bytes() == b'stream upload'
+        assert (root / "stream-up.bin").read_bytes() == b"stream upload"
 
         # put() with a caller-provided file object.
-        upload_buf2 = io.BytesIO(b'put stream')
-        put_result = client.put('put-stream.bin', fileobj=upload_buf2)
+        upload_buf2 = io.BytesIO(b"put stream")
+        put_result = client.put("put-stream.bin", fileobj=upload_buf2)
         assert put_result.success
         assert not upload_buf2.closed
-        assert (root / 'put-stream.bin').read_bytes() == b'put stream'
+        assert (root / "put-stream.bin").read_bytes() == b"put stream"
 
 
-def test_client_failed_download_leaves_destination_and_no_temp(
-        server, tmp_path):
+def test_client_failed_download_leaves_destination_and_no_temp(server, tmp_path):
     srv, _root = server
-    target_dir = tmp_path / 'dest'
+    target_dir = tmp_path / "dest"
     target_dir.mkdir()
-    dest = target_dir / 'existing.bin'
-    dest.write_bytes(b'keep me')
+    dest = target_dir / "existing.bin"
+    dest.write_bytes(b"keep me")
 
-    with TFTPClient(('127.0.0.1', srv.port), timeout=0.5) as client:
-        result = client.get_file('missing.bin', str(dest), overwrite=True)
+    with TFTPClient(("127.0.0.1", srv.port), timeout=0.5) as client:
+        result = client.get_file("missing.bin", str(dest), overwrite=True)
     assert not result.success
-    assert dest.read_bytes() == b'keep me'
-    assert os.listdir(target_dir) == ['existing.bin']
+    assert dest.read_bytes() == b"keep me"
+    assert os.listdir(target_dir) == ["existing.bin"]
 
 
 def test_client_netascii_roundtrip(server):
     srv, root = server
-    original = b'line one\nline two\r\nbare cr\rlast\n'
+    original = b"line one\nline two\r\nbare cr\rlast\n"
 
-    with TFTPClient(('127.0.0.1', srv.port),
-                    {proto.TFTP_OPTION_BLKSIZE: 8,
-                     proto.TFTP_OPTION_WINDOWSIZE: 3},
-                    mode='netascii', timeout=0.5) as client:
-        uploaded = client.put_from_memory(original, 'net.txt')
+    with TFTPClient(
+        ("127.0.0.1", srv.port),
+        {proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_WINDOWSIZE: 3},
+        mode="netascii",
+        timeout=0.5,
+    ) as client:
+        uploaded = client.put_from_memory(original, "net.txt")
         assert uploaded.success
         # Both sides translate to/from netascii on the wire; local storage
         # keeps the octet representation.
-        assert (root / 'net.txt').read_bytes() == original
-        downloaded = client.get_to_memory('net.txt')
+        assert (root / "net.txt").read_bytes() == original
+        downloaded = client.get_to_memory("net.txt")
         assert downloaded == original
         assert downloaded.success
 
 
 def test_client_strict_rfc1350_sends_no_options(server):
     srv, root = server
-    (root / 'strict.bin').write_bytes(b'strict data')
-    with TFTPClient(('127.0.0.1', srv.port), timeout=0.5,
-                    rfc1350=True) as client:
+    (root / "strict.bin").write_bytes(b"strict data")
+    with TFTPClient(("127.0.0.1", srv.port), timeout=0.5, rfc1350=True) as client:
         assert client._request_opts(proto.OP_RRQ) == {}
         assert client._request_opts(proto.OP_WRQ, size=5) == {}
-        data = client.get_to_memory('strict.bin')
-        assert data == b'strict data' and data.success
-        result = client.put_from_memory(b'strict up', 'strict-up.bin')
+        data = client.get_to_memory("strict.bin")
+        assert data == b"strict data" and data.success
+        result = client.put_from_memory(b"strict up", "strict-up.bin")
         assert result.success
-        assert (root / 'strict-up.bin').read_bytes() == b'strict up'
+        assert (root / "strict-up.bin").read_bytes() == b"strict up"
 
     # Also verify on the wire that a strict client sends no options at all.
     received = {}
     fake = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    fake.bind(('127.0.0.1', 0))
+    fake.bind(("127.0.0.1", 0))
     fake.settimeout(2.0)
     port = fake.getsockname()[1]
 
     def fake_server():
         request, addr = fake.recvfrom(65535)
-        received['request'] = request
-        fake.sendto(TFTPHelper.createDATA(1, b'hi'), addr)
+        received["request"] = request
+        fake.sendto(TFTPHelper.createDATA(1, b"hi"), addr)
 
     thread = threading.Thread(target=fake_server, daemon=True)
     thread.start()
     try:
-        with TFTPClient(('127.0.0.1', port), timeout=1.0,
-                        rfc1350=True) as client:
-            assert client.get_to_memory('x') == b'hi'
+        with TFTPClient(("127.0.0.1", port), timeout=1.0, rfc1350=True) as client:
+            assert client.get_to_memory("x") == b"hi"
     finally:
         thread.join(timeout=2)
         fake.close()
-    assert 'request' in received
-    filename, mode, opts = TFTPHelper.parseRRQ(received['request'][2:])
-    assert filename == 'x' and mode == 'octet' and opts == {}
+    assert "request" in received
+    filename, mode, opts = TFTPHelper.parseRRQ(received["request"][2:])
+    assert filename == "x" and mode == "octet" and opts == {}
 
 
-@pytest.mark.parametrize('case', [
-    ('download-drop-data-w1', 'get', 's2c', proto.OP_DATA, 2, 'drop', 1),
-    ('download-dup-data-w1', 'get', 's2c', proto.OP_DATA, 1, 'dup', 1),
-    ('download-drop-ack-w1', 'get', 'c2s', proto.OP_ACK, 2, 'drop', 1),
-    ('download-drop-data-w4', 'get', 's2c', proto.OP_DATA, 3, 'drop', 4),
-    ('download-drop-ack-w4', 'get', 'c2s', proto.OP_ACK, 4, 'drop', 4),
-    ('upload-drop-data-w1', 'put', 'c2s', proto.OP_DATA, 2, 'drop', 1),
-    ('upload-drop-ack-w1', 'put', 's2c', proto.OP_ACK, 2, 'drop', 1),
-    ('upload-drop-data-w4', 'put', 'c2s', proto.OP_DATA, 3, 'drop', 4),
-    ('upload-drop-ack-w4', 'put', 's2c', proto.OP_ACK, 4, 'drop', 4),
-    ('upload-dup-ack-w4', 'put', 's2c', proto.OP_ACK, 4, 'dup', 4),
-])
-def test_client_recovers_from_dropped_and_duplicate_packets(
-        server, case):
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("download-drop-data-w1", "get", "s2c", proto.OP_DATA, 2, "drop", 1),
+        ("download-dup-data-w1", "get", "s2c", proto.OP_DATA, 1, "dup", 1),
+        ("download-drop-ack-w1", "get", "c2s", proto.OP_ACK, 2, "drop", 1),
+        ("download-drop-data-w4", "get", "s2c", proto.OP_DATA, 3, "drop", 4),
+        ("download-drop-ack-w4", "get", "c2s", proto.OP_ACK, 4, "drop", 4),
+        ("upload-drop-data-w1", "put", "c2s", proto.OP_DATA, 2, "drop", 1),
+        ("upload-drop-ack-w1", "put", "s2c", proto.OP_ACK, 2, "drop", 1),
+        ("upload-drop-data-w4", "put", "c2s", proto.OP_DATA, 3, "drop", 4),
+        ("upload-drop-ack-w4", "put", "s2c", proto.OP_ACK, 4, "drop", 4),
+        ("upload-dup-ack-w4", "put", "s2c", proto.OP_ACK, 4, "dup", 4),
+    ],
+)
+def test_client_recovers_from_dropped_and_duplicate_packets(server, case):
     srv, root = server
     label, direction, wire_dir, wire_op, block, action, windowsize = case
     payload = bytes(range(256)) * 20  # 5120 bytes
-    if direction == 'get':
-        (root / 'file.bin').write_bytes(payload)
-        remote = 'file.bin'
+    if direction == "get":
+        (root / "file.bin").write_bytes(payload)
+        remote = "file.bin"
     else:
-        remote = 'up-' + label + '.bin'
+        remote = "up-" + label + ".bin"
 
-    opts = {proto.TFTP_OPTION_BLKSIZE: 8,
-            proto.TFTP_OPTION_WINDOWSIZE: windowsize}
+    opts = {proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_WINDOWSIZE: windowsize}
     rule = once_rule(wire_dir, wire_op, block, action)
-    with UDPProxy(('127.0.0.1', srv.port), rule) as proxy:
-        with TFTPClient(('127.0.0.1', proxy.front_port), opts,
-                        timeout=0.1, retries=15) as client:
-            if direction == 'get':
-                data = client.get_to_memory(remote)
-                assert data == payload
-                assert data.success
-            else:
-                result = client.put_from_memory(payload, remote)
-                assert result.success
-                assert result.error is None
-                assert (root / remote).read_bytes() == payload
+    with (
+        UDPProxy(("127.0.0.1", srv.port), rule) as proxy,
+        TFTPClient(
+            ("127.0.0.1", proxy.front_port), opts, timeout=0.1, retries=15
+        ) as client,
+    ):
+        if direction == "get":
+            data = client.get_to_memory(remote)
+            assert data == payload
+            assert data.success
+        else:
+            result = client.put_from_memory(payload, remote)
+            assert result.success
+            assert result.error is None
+            assert (root / remote).read_bytes() == payload
 
-    if action == 'drop':
+    if action == "drop":
         # The dropped packet must have been retransmitted at least once.
-        matching = [d for dir_, d in proxy.seen
-                    if dir_ == wire_dir and
-                    opcode_and_block(d) == (wire_op, block)]
+        matching = [
+            d
+            for dir_, d in proxy.seen
+            if dir_ == wire_dir and opcode_and_block(d) == (wire_op, block)
+        ]
         assert len(matching) >= 2
 
 
 def test_client_upload_recovers_when_final_ack_lost(server):
     srv, root = server
-    payload = b'short payload'  # two blocks with blksize 8; block 2 is final
-    rule = once_rule('s2c', proto.OP_ACK, 2, 'drop')
-    with UDPProxy(('127.0.0.1', srv.port), rule) as proxy:
-        with TFTPClient(('127.0.0.1', proxy.front_port),
-                        {proto.TFTP_OPTION_BLKSIZE: 8,
-                         proto.TFTP_OPTION_WINDOWSIZE: 1},
-                        timeout=0.1, retries=15) as client:
-            result = client.put_from_memory(payload, 'final-ack.bin')
+    payload = b"short payload"  # two blocks with blksize 8; block 2 is final
+    rule = once_rule("s2c", proto.OP_ACK, 2, "drop")
+    with (
+        UDPProxy(("127.0.0.1", srv.port), rule) as proxy,
+        TFTPClient(
+            ("127.0.0.1", proxy.front_port),
+            {proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_WINDOWSIZE: 1},
+            timeout=0.1,
+            retries=15,
+        ) as client,
+    ):
+        result = client.put_from_memory(payload, "final-ack.bin")
     assert result.success
-    assert (root / 'final-ack.bin').read_bytes() == payload
-    ack2 = [d for direction, d in proxy.seen
-            if direction == 's2c' and
-            opcode_and_block(d) == (proto.OP_ACK, 2)]
+    assert (root / "final-ack.bin").read_bytes() == payload
+    ack2 = [
+        d
+        for direction, d in proxy.seen
+        if direction == "s2c" and opcode_and_block(d) == (proto.OP_ACK, 2)
+    ]
     assert len(ack2) >= 2
 
 
 def test_client_retransmits_request_when_first_response_lost(tmp_path):
-    root = tmp_path / 'root'
+    root = tmp_path / "root"
     root.mkdir()
-    payload = b'initial response dropped' * 10
-    (root / 'f.bin').write_bytes(payload)
+    payload = b"initial response dropped" * 10
+    (root / "f.bin").write_bytes(payload)
     srv = tftpclient_server(root, retransmit_timeout=1.0)
-    fired = {'done': False}
+    fired = {"done": False}
 
     def rule(direction, data):
-        if direction == 's2c' and not fired['done']:
-            fired['done'] = True
+        if direction == "s2c" and not fired["done"]:
+            fired["done"] = True
             return []
         return [data]
 
     try:
-        with UDPProxy(('127.0.0.1', srv.port), rule) as proxy:
-            with TFTPClient(('127.0.0.1', proxy.front_port),
-                            {proto.TFTP_OPTION_BLKSIZE: 8},
-                            timeout=0.1, retries=10) as client:
-                data = client.get_to_memory('f.bin')
+        with (
+            UDPProxy(("127.0.0.1", srv.port), rule) as proxy,
+            TFTPClient(
+                ("127.0.0.1", proxy.front_port),
+                {proto.TFTP_OPTION_BLKSIZE: 8},
+                timeout=0.1,
+                retries=10,
+            ) as client,
+        ):
+            data = client.get_to_memory("f.bin")
         assert data == payload and data.success
-        rrqs = [d for direction, d in proxy.seen
-                if direction == 'c2s' and
-                TFTPHelper.get_opcode(d) == proto.OP_RRQ]
+        rrqs = [
+            d
+            for direction, d in proxy.seen
+            if direction == "c2s" and TFTPHelper.get_opcode(d) == proto.OP_RRQ
+        ]
         assert len(rrqs) >= 2
     finally:
         srv.stop()
@@ -373,10 +395,10 @@ def test_client_retransmits_request_when_first_response_lost(tmp_path):
 
 def test_client_ignores_packets_from_wrong_tid():
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    server_sock.bind(('127.0.0.1', 0))
+    server_sock.bind(("127.0.0.1", 0))
     server_sock.settimeout(2.0)
     port = server_sock.getsockname()[1]
-    payload = b'A' * 512
+    payload = b"A" * 512
     errors = []
 
     def fake_server():
@@ -387,73 +409,89 @@ def test_client_ignores_packets_from_wrong_tid():
         assert TFTPHelper.get_opcode(ack) == proto.OP_ACK
 
         spoof = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        spoof.bind(('127.0.0.1', 0))
+        spoof.bind(("127.0.0.1", 0))
         spoof.settimeout(1.0)
         try:
-            spoof.sendto(TFTPHelper.createDATA(2, b'BAD'), client_addr)
+            spoof.sendto(TFTPHelper.createDATA(2, b"BAD"), client_addr)
             err, _ = spoof.recvfrom(65535)
             errors.append(err)
         finally:
             spoof.close()
 
-        server_sock.sendto(TFTPHelper.createDATA(2, b'END'), client_addr)
+        server_sock.sendto(TFTPHelper.createDATA(2, b"END"), client_addr)
         ack2, _ = server_sock.recvfrom(65535)
         assert TFTPHelper.get_opcode(ack2) == proto.OP_ACK
 
     thread = threading.Thread(target=fake_server, daemon=True)
     thread.start()
     try:
-        with TFTPClient(('127.0.0.1', port), timeout=1.0) as client:
-            data = client.get_to_memory('x')
+        with TFTPClient(("127.0.0.1", port), timeout=1.0) as client:
+            data = client.get_to_memory("x")
     finally:
         thread.join(timeout=2)
         server_sock.close()
-    assert data == payload + b'END'
+    assert data == payload + b"END"
     assert data.success
     assert errors
     code, _msg = TFTPHelper.parseERROR(errors[0][2:])
     assert code == proto.ERROR_UNKNOWN_ID
 
 
-def test_client_cli_legacy_get_put_and_argparse(server, tmp_path,
-                                                monkeypatch, capsys):
+def test_client_cli_legacy_get_put_and_argparse(server, tmp_path, monkeypatch, capsys):
     srv, root = server
-    (root / 'cli.txt').write_bytes(b'cli download')
-    (tmp_path / 'local.txt').write_bytes(b'cli upload')
+    (root / "cli.txt").write_bytes(b"cli download")
+    (tmp_path / "local.txt").write_bytes(b"cli upload")
     monkeypatch.chdir(tmp_path)
 
-    with TFTPClient(('127.0.0.1', srv.port), timeout=0.5,
-                    verbose=True) as client:
-        assert client.get(['cli.txt']) is True
-        assert (tmp_path / 'cli.txt').read_bytes() == b'cli download'
+    with TFTPClient(("127.0.0.1", srv.port), timeout=0.5, verbose=True) as client:
+        assert client.get(["cli.txt"]) is True
+        assert (tmp_path / "cli.txt").read_bytes() == b"cli download"
         # Second get without -f refuses to overwrite.
-        assert client.get(['cli.txt']) is False
-        assert client.get(['-f', 'cli.txt']) is True
-        assert client.put(['local.txt']) is True
-        assert (root / 'local.txt').read_bytes() == b'cli upload'
+        assert client.get(["cli.txt"]) is False
+        assert client.get(["-f", "cli.txt"]) is True
+        assert client.put(["local.txt"]) is True
+        assert (root / "local.txt").read_bytes() == b"cli upload"
 
     out = capsys.readouterr().out
-    assert 'Transfer complete' in out
-    assert 'Retrieving' in out
-    assert 'Pushing' in out
+    assert "Transfer complete" in out
+    assert "Retrieving" in out
+    assert "Pushing" in out
 
     # argparse CLI help and option parsing.
-    assert tftpclient.main(['--help']) == 0
+    assert tftpclient.main(["--help"]) == 0
     outs = capsys.readouterr().out
-    for flag in ('--host', '--port', '--mode', '--blksize',
-                 '--windowsize', '--rfc1350'):
+    for flag in (
+        "--host",
+        "--port",
+        "--mode",
+        "--blksize",
+        "--windowsize",
+        "--rfc1350",
+    ):
         assert flag in outs
-    assert tftpclient.main(['-?']) == 0
+    assert tftpclient.main(["-?"]) == 0
     parser = tftpclient.build_arg_parser()
-    opts = parser.parse_args([
-        '-h', '127.0.0.1', '-p', '6900', '-m', 'netascii',
-        '-b', '512', '-w', '4', '-r'])
-    assert opts.host == '127.0.0.1'
+    opts = parser.parse_args(
+        [
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "6900",
+            "-m",
+            "netascii",
+            "-b",
+            "512",
+            "-w",
+            "4",
+            "-r",
+        ]
+    )
+    assert opts.host == "127.0.0.1"
     assert opts.port == 6900
-    assert opts.mode == 'netascii'
+    assert opts.mode == "netascii"
     assert opts.blksize == 512
     assert opts.windowsize == 4
     assert opts.rfc1350 is True
-    assert tftpclient.main(['-b', '1']) == 2
-    assert tftpclient.main(['-w', '70000']) == 2
-    assert tftpclient.main(['-p', 'notanumber']) == 2
+    assert tftpclient.main(["-b", "1"]) == 2
+    assert tftpclient.main(["-w", "70000"]) == 2
+    assert tftpclient.main(["-p", "notanumber"]) == 2
