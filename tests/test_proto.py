@@ -115,6 +115,12 @@ def test_parse_options_valid_and_defaults():
         proto.TFTP_OPTION_TSIZE: 0,
     }
 
+    # parse_options still accepts the full RFC7440 range; server-side
+    # clamping to TFTP_WINDOWSIZE_CAP happens during negotiation.
+    opts = TFTPHelper.parse_options({proto.TFTP_OPTION_WINDOWSIZE: "65535"})
+    assert opts[proto.TFTP_OPTION_WINDOWSIZE] == 65535
+    assert 1 < proto.TFTP_WINDOWSIZE_CAP < 32768
+
 
 @pytest.mark.parametrize(
     "opts",

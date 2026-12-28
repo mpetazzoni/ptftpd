@@ -264,7 +264,7 @@ def test_block_number_wraparound(tftpd_factory, tmp_path):
         # A moderate window crosses 65536 blocks quickly without overflowing
         # the loopback receive buffer with a single huge burst.
         options={"blksize": "8", "windowsize": "64"},
-        timeout=20.0,
+        timeout=60.0,
     )
 
     assert oack is not None

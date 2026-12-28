@@ -23,8 +23,12 @@
 This is a simple TFTP client that supports pull/push files from/to a
 TFTP server. It fully supports the TFTP specification as defined in
 RFC1350. It also supports the TFTP Option Extension protocol (per
-RFC2347), the block size option as defined in RFC2348, the transfer
-size option from RFC2349 and the windowsize option from RFC7440.
+RFC2347), the block size option as defined in RFC2348, the timeout
+interval and transfer size options from RFC2349 and the windowsize
+option from RFC7440 (negotiated window sizes are capped to a safe upper
+bound).  In strict RFC1350 mode option negotiation is disabled, but
+16-bit block number wraparound is still performed as required by
+RFC1350.
 
 It can be used interactively (the ``ptftp`` command) or as a Python
 library::
@@ -221,6 +225,7 @@ class TFTPClient:
         notification_callbacks=None,
         timeout=None,
         retries=5,
+        dally_timeout=None,
         verbose=False,
     ):
         """
@@ -238,6 +243,9 @@ class TFTPClient:
                 callbacks to use for the callback notification engine.
             timeout (float): per-packet timeout in seconds.
             retries (int): number of retransmission attempts.
+            dally_timeout (float): how long to stay up after a completed
+                download to re-ACK a retransmitted final DATA block.  Defaults
+                to the retransmit timeout.
             verbose (bool): print progress messages (used by the CLI).
         """
 
@@ -252,6 +260,14 @@ class TFTPClient:
         self.verbose = verbose
         self.timeout = float(
             timeout if timeout is not None else state.STATE_RETRANSMIT_TIMEOUT
+        )
+        self._dally_timeout_override = (
+            None if dally_timeout is None else float(dally_timeout)
+        )
+        self.dally_timeout = (
+            self.timeout * 2.0
+            if self._dally_timeout_override is None
+            else self._dally_timeout_override
         )
         self.retries = int(retries)
         self.sock = None
@@ -390,11 +406,18 @@ class TFTPClient:
             peer_state.state = state.STATE_ERROR
             return
 
+        stall_budget = self.timeout * max(1, self.retries + 1)
+        deadline = time.monotonic() + stall_budget
+
         while not peer_state.done:
+            if time.monotonic() >= deadline:
+                self._set_error("Transfer deadline exceeded.")
+                peer_state.state = state.STATE_ERROR
+                break
             try:
                 request, addr = self.sock.recvfrom()
             except TimeoutError:
-                if self._retries_used >= self.retries:
+                if self._retries_used >= self.retries or time.monotonic() >= deadline:
                     self._set_error("Connection timed out.")
                     peer_state.state = state.STATE_ERROR
                     break
@@ -432,8 +455,14 @@ class TFTPClient:
                 peer_state.tid = addr[1]
                 self._log(f"Communicating with {self.peer[0]}:{peer_state.tid}.")
 
-            self._retries_used = 0
+            progress_before = peer_state.progress_seq
             response = self._process_packet(peer_state, request)
+            if peer_state.progress_seq != progress_before:
+                # Only real in-window progress resets retries and the stall
+                # deadline; duplicate or future packets must not keep the
+                # transfer alive forever.
+                self._retries_used = 0
+                deadline = time.monotonic() + stall_budget
             target = (peer_ip, peer_state.tid)
             if response:
                 try:
@@ -446,7 +475,60 @@ class TFTPClient:
             if self.error:
                 break
 
+        if (
+            peer_state.done
+            and not self.error
+            and peer_state.op == proto.OP_RRQ
+            and peer_state.state != state.STATE_ERROR
+        ):
+            self._dally_after_download(peer_state, peer_ip)
+
         self.PTFTP_STATE = peer_state
+
+    def _dally_after_download(self, peer_state, peer_ip):
+        """Stay up briefly after the final ACK to re-ACK a retransmitted
+        final DATA block when our final ACK was lost (RFC1350)."""
+        dally_timeout = self.dally_timeout
+        if dally_timeout <= 0 or peer_state.tid is None or self.sock is None:
+            return
+        deadline = time.monotonic() + dally_timeout
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.sock.settimeout(remaining)
+                try:
+                    request, addr = self.sock.recvfrom()
+                except (TimeoutError, OSError):
+                    break
+                if addr[0] != peer_ip or addr[1] != peer_state.tid:
+                    try:
+                        self.sock.send(
+                            proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID),
+                            addr,
+                        )
+                    except OSError:
+                        pass
+                    continue
+                try:
+                    opcode = proto.TFTPHelper.get_opcode(request)
+                    if opcode == proto.OP_ERROR:
+                        break
+                    if opcode != proto.OP_DATA:
+                        continue
+                    num, data = proto.TFTPHelper.parseDATA(request[2:])
+                except SyntaxError:
+                    continue
+                packets = peer_state.handle_data(num, data)
+                if packets:
+                    try:
+                        self._send_packets(packets, (peer_ip, peer_state.tid))
+                    except OSError:
+                        break
+        finally:
+            if self.sock is not None:
+                self.sock.settimeout(self.timeout)
 
     def _process_packet(self, peer_state, request):
         try:
@@ -564,11 +646,17 @@ class TFTPClient:
             peer_state.error = proto.ERROR_OPTION_NEGOCIATION
             return proto.TFTPHelper.createERROR(proto.ERROR_OPTION_NEGOCIATION)
 
+        parsed[proto.TFTP_OPTION_WINDOWSIZE] = min(
+            parsed[proto.TFTP_OPTION_WINDOWSIZE], proto.TFTP_WINDOWSIZE_CAP
+        )
         peer_state.set_opts(parsed)
+        peer_state.progress_seq += 1
         self.negotiated_opts = dict(parsed)
         if proto.TFTP_OPTION_TIMEOUT in parsed:
             try:
                 self.timeout = max(0.01, float(parsed[proto.TFTP_OPTION_TIMEOUT]))
+                if self._dally_timeout_override is None:
+                    self.dally_timeout = self.timeout * 2.0
                 if self.sock is not None:
                     self.sock.settimeout(self.timeout)
             except (TypeError, ValueError, OSError):
@@ -693,9 +781,9 @@ class TFTPClient:
 
         opts = self._request_opts(proto.OP_RRQ)
         request = proto.TFTPHelper.createRRQ(remote, self.transfer_mode, opts)
-        start = time.time()
+        start = time.monotonic()
         self._run_transfer(peer_state, request)
-        self.transfer_time = time.time() - start
+        self.transfer_time = time.monotonic() - start
 
         success = bool(peer_state.done and not self.error)
         error = None
@@ -825,9 +913,9 @@ class TFTPClient:
 
         opts = self._request_opts(proto.OP_WRQ, size=size)
         request = proto.TFTPHelper.createWRQ(remote, self.transfer_mode, opts)
-        start = time.time()
+        start = time.monotonic()
         self._run_transfer(peer_state, request)
-        self.transfer_time = time.time() - start
+        self.transfer_time = time.monotonic() - start
 
         success = bool(peer_state.done and not self.error)
         error = None

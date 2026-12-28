@@ -218,6 +218,73 @@ def test_set_opts_tsize_zero_replaced_and_defaults():
     assert st.opts[proto.TFTP_OPTION_WINDOWSIZE] == 1
 
 
+def test_set_opts_clamps_oversized_windowsize():
+    st = state.TFTPState(("127.0.0.1", 1), proto.OP_RRQ, "", "f", "octet")
+    st.set_opts({proto.TFTP_OPTION_WINDOWSIZE: 65535})
+    assert st.opts[proto.TFTP_OPTION_WINDOWSIZE] == proto.TFTP_WINDOWSIZE_CAP
+
+
+def test_fill_window_is_bounded_by_windowsize_cap():
+    # Even if opts is poked directly, the sender must not buffer more than
+    # TFTP_WINDOWSIZE_CAP packets in one window.
+    data = b"A" * (proto.TFTP_WINDOWSIZE_CAP * 8 + 8)
+    sender = make_sender(data, blksize=8, windowsize=65535)
+    packets = sender.start_sending()
+    assert len(packets) == proto.TFTP_WINDOWSIZE_CAP
+    assert sender.state != state.STATE_ERROR
+
+
+def test_duplicate_ack_does_not_refresh_timers_or_retries():
+    sender = make_sender(b"A" * 40, blksize=8, windowsize=4)
+    sender.start_sending()
+    sender.ping()
+    sender.last_activity = 12.5
+    sender.retransmit_count = 4
+    progress = sender.progress_seq
+
+    dup = sender.ack_received(0)
+    assert [TFTPHelper.parseDATA(p[2:])[0] for p in dup] == [1, 2, 3, 4]
+    assert sender.last_activity == 12.5
+    assert sender.retransmit_count == 4
+    assert sender.progress_seq == progress
+
+    # In-window progress refreshes activity and resets the retry counter.
+    out = sender.ack_received(2)
+    assert [TFTPHelper.parseDATA(p[2:])[0] for p in out] == [5, 6]
+    assert sender.last_activity > 12.5
+    assert sender.retransmit_count == 0
+    assert sender.progress_seq == progress + 1
+
+
+def test_duplicate_and_future_data_do_not_refresh_timers():
+    receiver = make_receiver(blksize=4, windowsize=1)
+    ack = receiver.handle_data(1, b"abcd")
+    assert TFTPHelper.parseACK(ack[0][2:]) == 1
+    receiver.last_activity = 33.0
+    receiver.retransmit_count = 3
+    progress = receiver.progress_seq
+
+    # Duplicate already-acknowledged block re-ACKs but must not refresh.
+    dup = receiver.handle_data(1, b"abcd")
+    assert TFTPHelper.parseACK(dup[0][2:]) == 1
+    assert receiver.last_activity == 33.0
+    assert receiver.retransmit_count == 3
+    assert receiver.progress_seq == progress
+
+    # Future/out-of-order block is ignored and must not refresh.
+    assert receiver.handle_data(3, b"ghij") == []
+    assert receiver.last_activity == 33.0
+    assert receiver.retransmit_count == 3
+    assert receiver.progress_seq == progress
+
+    # In-window progress updates activity and resets the retry counter.
+    ack = receiver.handle_data(2, b"ef")
+    assert TFTPHelper.parseACK(ack[0][2:]) == 2
+    assert receiver.last_activity > 33.0
+    assert receiver.retransmit_count == 0
+    assert receiver.progress_seq == progress + 1
+
+
 def test_resolve_path_jail(tmp_path):
     root = tmp_path / "root"
     root.mkdir()
@@ -280,3 +347,72 @@ def test_state_path_valid_flag(tmp_path):
     assert not st.path_valid
     ok = state.TFTPState(("127.0.0.1", 1), proto.OP_RRQ, str(root), "file", "octet")
     assert ok.path_valid
+
+
+def test_windows_unsafe_names_rejected_only_on_windows(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "normal.txt").write_bytes(b"ok")
+
+    for bad in [
+        "CON",
+        "con.txt",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM1",
+        "com9.log",
+        "LPT1",
+        "lpt9.tar.gz",
+        "file:stream",
+        "trailing.",
+        "trailing ",
+        "sub/CON/file.txt",
+    ]:
+        with pytest.raises(ValueError):
+            state._validate_windows_path(bad)
+
+    for good in ["normal.txt", "console", "COM10", "LPT0", "name.with.dots"]:
+        state._validate_windows_path(good)
+
+    # On POSIX these names are ordinary filenames and must keep working.
+    monkeypatch.setattr(state, "_IS_WINDOWS", False)
+    for name in ["file:stream", "trailing.", "CON"]:
+        resolved = state.resolve_path(str(root), name)
+        assert resolved == str(root.resolve() / name)
+
+    monkeypatch.setattr(state, "_IS_WINDOWS", True)
+    for name in ["file:stream", "trailing.", "CON"]:
+        with pytest.raises(ValueError):
+            state.resolve_path(str(root), name)
+
+
+def test_resolve_path_symlink_edges(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    inside = root / "inside.txt"
+    inside.write_bytes(b"inside")
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"outside")
+
+    # A symlink resolving inside the jail is canonicalized to its target.
+    in_link = root / "in-link"
+    in_link.symlink_to(inside)
+    assert state.resolve_path(str(root), "in-link") == str(inside.resolve())
+
+    # A symlink escaping the jail is rejected.
+    out_link = root / "out-link"
+    out_link.symlink_to(outside)
+    with pytest.raises(ValueError):
+        state.resolve_path(str(root), "out-link")
+
+    # A dangling symlink pointing outside the jail is rejected too.
+    dangling = root / "dangling"
+    dangling.symlink_to(tmp_path / "missing.txt")
+    with pytest.raises(ValueError):
+        state.resolve_path(str(root), "dangling")
+
+    # Null bytes and empty components remain rejected.
+    for bad in ["", "\x00", "a\x00b"]:
+        with pytest.raises(ValueError):
+            state.resolve_path(str(root), bad)

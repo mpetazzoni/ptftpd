@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from ptftplib import notify, proto, tftpserver
+from ptftplib import notify, proto, state, tftpserver
 from ptftplib.proto import TFTPHelper
 from ptftplib.tftpserver import (
     TFTPServer,
@@ -479,6 +479,294 @@ def test_wrq_allow_overwrite(running_server, tmp_path):
         _op, data, _ = peer.recv_op()
         assert TFTPHelper.get_opcode(data) == proto.OP_ACK
     assert target.read_bytes() == b"new-data"
+    # No temporary upload files are left behind after the atomic replace.
+    assert [p.name for p in root.iterdir()] == ["over.bin"]
+
+
+def _assert_only_target(root, name):
+    assert sorted(p.name for p in root.iterdir()) == [name]
+
+
+def test_rrq_windowsize_65535_is_capped(running_server, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    payload = bytes(range(256)) * 2 + b"tail!"  # 517 bytes -> 71 blocks of 8
+    (root / "big.bin").write_bytes(payload)
+    srv = running_server(root)
+
+    with RawPeer(timeout=3.0) as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ(
+                "big.bin",
+                "octet",
+                {
+                    proto.TFTP_OPTION_BLKSIZE: 8,
+                    proto.TFTP_OPTION_WINDOWSIZE: 65535,
+                },
+            )
+        )
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        oack = TFTPHelper.parseOACK(data[2:])
+        assert oack["windowsize"] == str(proto.TFTP_WINDOWSIZE_CAP)
+        peer.send(TFTPHelper.createACK(0))
+
+        received = bytearray()
+        while True:
+            op, data, _ = peer.recv_op()
+            assert op == proto.OP_DATA
+            num, chunk = TFTPHelper.parseDATA(data[2:])
+            received.extend(chunk)
+            peer.send(TFTPHelper.createACK(num))
+            if len(chunk) < 8:
+                break
+    assert bytes(received) == payload
+    assert wait_until(lambda: not srv.client_registry)
+
+
+def test_wrq_windowsize_65535_is_capped(running_server, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    srv = running_server(root)
+
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createWRQ(
+                "up.bin",
+                "octet",
+                {
+                    proto.TFTP_OPTION_BLKSIZE: 8,
+                    proto.TFTP_OPTION_WINDOWSIZE: 65535,
+                },
+            )
+        )
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        oack = TFTPHelper.parseOACK(data[2:])
+        assert oack["windowsize"] == str(proto.TFTP_WINDOWSIZE_CAP)
+        peer.send(TFTPHelper.createDATA(1, b"hello"))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ACK
+        assert TFTPHelper.parseACK(data[2:]) == 1
+    assert (root / "up.bin").read_bytes() == b"hello"
+
+
+def test_rrq_symlink_swap_is_rejected(running_server, tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    secret = tmp_path / "secret.txt"
+    secret.write_bytes(b"top secret")
+    link = root / "swapped"
+    link.symlink_to(secret)
+    srv = running_server(root)
+    # Simulate a symlink swapped in between resolve_path() and open().
+    monkeypatch.setattr(state, "resolve_path", lambda _root, _name: str(link))
+
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createRRQ("swapped", "octet", {}))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ERROR
+        code, _ = TFTPHelper.parseERROR(data[2:])
+        assert code == proto.ERROR_ACCESS_VIOLATION
+
+
+def test_wrq_overwrite_rejects_directory_and_symlink_targets(
+    running_server, tmp_path, monkeypatch
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "adir").mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"keep me")
+    link = root / "link"
+    link.symlink_to(outside)
+    srv = running_server(root, allow_overwrite=True)
+
+    for target in ("adir", "link"):
+        with RawPeer() as peer:
+            peer.server = ("127.0.0.1", srv.port)
+            peer.send(TFTPHelper.createWRQ(target, "octet", {}))
+            op, data, _ = peer.recv_op()
+            assert op == proto.OP_ERROR
+            code, _ = TFTPHelper.parseERROR(data[2:])
+            assert code == proto.ERROR_ACCESS_VIOLATION
+    assert (root / "adir").is_dir()
+    assert outside.read_bytes() == b"keep me"
+    assert link.is_symlink()
+    assert not any(p.name.startswith(".ptftpd-") for p in root.iterdir())
+
+    # A symlink swapped in after the jail check is rejected as well.
+    monkeypatch.setattr(state, "resolve_path", lambda _root, _name: str(link))
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createWRQ("link", "octet", {}))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ERROR
+        code, _ = TFTPHelper.parseERROR(data[2:])
+        assert code == proto.ERROR_ACCESS_VIOLATION
+    assert outside.read_bytes() == b"keep me"
+    assert not any(p.name.startswith(".ptftpd-") for p in root.iterdir())
+
+
+def test_wrq_overwrite_abort_preserves_original_and_removes_temp(
+    running_server, tmp_path
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    target = root / "over.bin"
+    target.write_bytes(b"original bytes")
+    srv = running_server(root, allow_overwrite=True)
+
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createWRQ("over.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 8})
+        )
+        op, _data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        peer.send(TFTPHelper.createDATA(1, b"12345678"))
+        op, _data, _ = peer.recv_op()
+        assert op == proto.OP_ACK
+        # The original target is untouched until the upload completes.
+        assert target.read_bytes() == b"original bytes"
+        peer.send(TFTPHelper.createERROR(proto.ERROR_UNDEF, "abort"))
+        assert wait_until(lambda: not srv.client_registry)
+        assert wait_until(
+            lambda: not any(p.name.startswith(".ptftpd-") for p in root.iterdir())
+        )
+    assert target.read_bytes() == b"original bytes"
+    _assert_only_target(root, "over.bin")
+
+
+def test_wrq_overwrite_illegal_packet_preserves_original(running_server, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    target = root / "over.bin"
+    target.write_bytes(b"original bytes")
+    srv = running_server(root, allow_overwrite=True)
+
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createWRQ("over.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 8})
+        )
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        peer.send(TFTPHelper.createDATA(1, b"12345678"))
+        op, data, _ = peer.recv_op()
+        assert proto.TFTPHelper.parseACK(data[2:]) == 1
+        # An illegal ACK during an upload aborts and purges the temp file.
+        peer.send(TFTPHelper.createACK(1))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ERROR
+        code, _ = TFTPHelper.parseERROR(data[2:])
+        assert code == proto.ERROR_ILLEGAL_OP
+        assert wait_until(lambda: not srv.client_registry)
+        assert wait_until(
+            lambda: not any(p.name.startswith(".ptftpd-") for p in root.iterdir())
+        )
+    assert target.read_bytes() == b"original bytes"
+    _assert_only_target(root, "over.bin")
+
+
+def test_wrq_overwrite_timeout_preserves_original(running_server, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    target = root / "over.bin"
+    target.write_bytes(b"original bytes")
+    srv = running_server(
+        root,
+        allow_overwrite=True,
+        retransmit_timeout=0.05,
+        max_retries=1,
+        stale_timeout=5.0,
+    )
+
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createWRQ("over.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 8})
+        )
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        peer.send(TFTPHelper.createDATA(1, b"12345678"))
+        op, data, _ = peer.recv_op()
+        assert proto.TFTPHelper.parseACK(data[2:]) == 1
+        assert target.read_bytes() == b"original bytes"
+        # Stop sending: retransmit limit expires and the transfer is purged.
+        assert wait_until(lambda: not srv.client_registry, timeout=2.0)
+        assert wait_until(
+            lambda: not any(p.name.startswith(".ptftpd-") for p in root.iterdir())
+        )
+    assert target.read_bytes() == b"original bytes"
+    _assert_only_target(root, "over.bin")
+
+
+def test_duplicate_acks_do_not_prevent_stale_expiry(running_server, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "file.bin").write_bytes(b"0123456789")
+    srv = running_server(
+        root, retransmit_timeout=1.0, max_retries=50, stale_timeout=0.25
+    )
+
+    with RawPeer(timeout=0.2) as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ(
+                "file.bin",
+                "octet",
+                {
+                    proto.TFTP_OPTION_BLKSIZE: 8,
+                    proto.TFTP_OPTION_WINDOWSIZE: 1,
+                },
+            )
+        )
+        op, _data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        peer.send(TFTPHelper.createACK(0))
+        op, _data, _ = peer.recv_op()
+        assert op == proto.OP_DATA
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and srv.client_registry:
+            peer.send(TFTPHelper.createACK(0))
+            time.sleep(0.02)
+    assert not srv.client_registry
+
+
+def test_duplicate_acks_do_not_reset_retransmit_limit(running_server, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "file.bin").write_bytes(b"0123456789")
+    srv = running_server(
+        root, retransmit_timeout=0.05, max_retries=2, stale_timeout=5.0
+    )
+
+    with RawPeer(timeout=0.2) as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ(
+                "file.bin",
+                "octet",
+                {
+                    proto.TFTP_OPTION_BLKSIZE: 8,
+                    proto.TFTP_OPTION_WINDOWSIZE: 1,
+                },
+            )
+        )
+        op, _data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        peer.send(TFTPHelper.createACK(0))
+        op, _data, _ = peer.recv_op()
+        assert op == proto.OP_DATA
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and srv.client_registry:
+            peer.send(TFTPHelper.createACK(0))
+            time.sleep(0.01)
+    assert not srv.client_registry
 
 
 def test_wrq_retry_after_option_error(running_server, tmp_path):
@@ -692,6 +980,7 @@ def test_large_transfer_no_recursion_or_message_too_long(running_server, tmp_pat
         ("127.0.0.1", srv.port),
         {proto.TFTP_OPTION_BLKSIZE: 1400, proto.TFTP_OPTION_WINDOWSIZE: 32},
         timeout=1.0,
+        dally_timeout=0.01,
     ) as client:
         data = client.get_to_memory("big.bin")
     assert data == payload
@@ -699,6 +988,7 @@ def test_large_transfer_no_recursion_or_message_too_long(running_server, tmp_pat
 
 
 def test_get_max_udp_datagram_size_portable(monkeypatch, capsys):
+    get_max_udp_datagram_size.cache_clear()
     size = get_max_udp_datagram_size()
     assert isinstance(size, int)
     assert 512 <= size <= 65507
@@ -708,6 +998,7 @@ def test_get_max_udp_datagram_size_portable(monkeypatch, capsys):
         "check_output",
         lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("sysctl")),
     )
+    get_max_udp_datagram_size.cache_clear()
     assert 512 <= get_max_udp_datagram_size() <= 65507
     assert capsys.readouterr().err == ""
 
@@ -715,17 +1006,28 @@ def test_get_max_udp_datagram_size_portable(monkeypatch, capsys):
         raise subprocess.CalledProcessError(1, ["sysctl"])
 
     monkeypatch.setattr(tftpserver.subprocess, "check_output", bad_exit)
+    get_max_udp_datagram_size.cache_clear()
     assert 512 <= get_max_udp_datagram_size() <= 65507
 
-    monkeypatch.setattr(
-        tftpserver.subprocess, "check_output", lambda *a, **kw: b"1024\n"
-    )
+    calls = {"n": 0}
+
+    def returns_1024(*a, **kw):
+        calls["n"] += 1
+        return b"1024\n"
+
+    monkeypatch.setattr(tftpserver.subprocess, "check_output", returns_1024)
+    get_max_udp_datagram_size.cache_clear()
     assert get_max_udp_datagram_size() == 1024
+    # Cached: the sysctl subprocess is not forked for every negotiation.
+    assert get_max_udp_datagram_size() == 1024
+    assert calls["n"] == 1
 
     monkeypatch.setattr(
         tftpserver.subprocess, "check_output", lambda *a, **kw: b"garbage"
     )
+    get_max_udp_datagram_size.cache_clear()
     assert 512 <= get_max_udp_datagram_size() <= 65507
+    get_max_udp_datagram_size.cache_clear()
 
 
 def test_get_ip_config_for_iface_and_config_error(tmp_path):
@@ -761,7 +1063,9 @@ def test_server_lifecycle_and_notification_callbacks(tmp_path):
         assert srv.port > 0
         thread = srv.start()
         assert thread.is_alive()
-        with TFTPClient(("127.0.0.1", srv.port), timeout=0.5) as client:
+        with TFTPClient(
+            ("127.0.0.1", srv.port), timeout=0.5, dally_timeout=0.01
+        ) as client:
             assert client.get_to_memory("f.txt") == b"hello"
         assert any(e[0] == notify.TRANSFER_STARTED for e in events)
         assert wait_until(

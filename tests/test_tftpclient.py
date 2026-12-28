@@ -5,6 +5,7 @@ import os
 import select
 import socket
 import threading
+import time
 
 import pytest
 
@@ -122,6 +123,7 @@ def test_client_download_upload_paths_and_results(server, tmp_path):
         ("127.0.0.1", srv.port),
         {proto.TFTP_OPTION_BLKSIZE: 64, proto.TFTP_OPTION_WINDOWSIZE: 4},
         timeout=0.5,
+        dally_timeout=0.01,
     ) as client:
         result = client.get_file("remote.bin", str(dest))
         assert result.success and result.ok
@@ -170,6 +172,7 @@ def test_client_memory_transfers_and_caller_fileobjects(server):
         ("127.0.0.1", srv.port),
         {proto.TFTP_OPTION_BLKSIZE: 32, proto.TFTP_OPTION_WINDOWSIZE: 2},
         timeout=0.5,
+        dally_timeout=0.01,
     ) as client:
         buf = io.BytesIO()
         result = client.get_file("m.bin", fileobj=buf)
@@ -216,7 +219,7 @@ def test_client_failed_download_leaves_destination_and_no_temp(server, tmp_path)
     dest = target_dir / "existing.bin"
     dest.write_bytes(b"keep me")
 
-    with TFTPClient(("127.0.0.1", srv.port), timeout=0.5) as client:
+    with TFTPClient(("127.0.0.1", srv.port), timeout=0.5, dally_timeout=0.01) as client:
         result = client.get_file("missing.bin", str(dest), overwrite=True)
     assert not result.success
     assert dest.read_bytes() == b"keep me"
@@ -232,6 +235,7 @@ def test_client_netascii_roundtrip(server):
         {proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_WINDOWSIZE: 3},
         mode="netascii",
         timeout=0.5,
+        dally_timeout=0.01,
     ) as client:
         uploaded = client.put_from_memory(original, "net.txt")
         assert uploaded.success
@@ -246,7 +250,9 @@ def test_client_netascii_roundtrip(server):
 def test_client_strict_rfc1350_sends_no_options(server):
     srv, root = server
     (root / "strict.bin").write_bytes(b"strict data")
-    with TFTPClient(("127.0.0.1", srv.port), timeout=0.5, rfc1350=True) as client:
+    with TFTPClient(
+        ("127.0.0.1", srv.port), timeout=0.5, rfc1350=True, dally_timeout=0.01
+    ) as client:
         assert client._request_opts(proto.OP_RRQ) == {}
         assert client._request_opts(proto.OP_WRQ, size=5) == {}
         data = client.get_to_memory("strict.bin")
@@ -270,7 +276,9 @@ def test_client_strict_rfc1350_sends_no_options(server):
     thread = threading.Thread(target=fake_server, daemon=True)
     thread.start()
     try:
-        with TFTPClient(("127.0.0.1", port), timeout=1.0, rfc1350=True) as client:
+        with TFTPClient(
+            ("127.0.0.1", port), timeout=1.0, rfc1350=True, dally_timeout=0.01
+        ) as client:
             assert client.get_to_memory("x") == b"hi"
     finally:
         thread.join(timeout=2)
@@ -310,7 +318,11 @@ def test_client_recovers_from_dropped_and_duplicate_packets(server, case):
     with (
         UDPProxy(("127.0.0.1", srv.port), rule) as proxy,
         TFTPClient(
-            ("127.0.0.1", proxy.front_port), opts, timeout=0.1, retries=15
+            ("127.0.0.1", proxy.front_port),
+            opts,
+            timeout=0.1,
+            retries=15,
+            dally_timeout=0.01,
         ) as client,
     ):
         if direction == "get":
@@ -379,6 +391,7 @@ def test_client_retransmits_request_when_first_response_lost(tmp_path):
                 {proto.TFTP_OPTION_BLKSIZE: 8},
                 timeout=0.1,
                 retries=10,
+                dally_timeout=0.01,
             ) as client,
         ):
             data = client.get_to_memory("f.bin")
@@ -425,7 +438,7 @@ def test_client_ignores_packets_from_wrong_tid():
     thread = threading.Thread(target=fake_server, daemon=True)
     thread.start()
     try:
-        with TFTPClient(("127.0.0.1", port), timeout=1.0) as client:
+        with TFTPClient(("127.0.0.1", port), timeout=1.0, dally_timeout=0.01) as client:
             data = client.get_to_memory("x")
     finally:
         thread.join(timeout=2)
@@ -437,13 +450,124 @@ def test_client_ignores_packets_from_wrong_tid():
     assert code == proto.ERROR_UNKNOWN_ID
 
 
+def test_client_dally_timeout_default_and_override():
+    default = TFTPClient(("127.0.0.1", 69), timeout=0.25)
+    assert default.dally_timeout == pytest.approx(0.5)
+    overridden = TFTPClient(("127.0.0.1", 69), timeout=0.25, dally_timeout=0.05)
+    assert overridden.dally_timeout == pytest.approx(0.05)
+
+
+def test_client_negotiates_capped_windowsize(server):
+    srv, root = server
+    payload = bytes(range(256)) * 4  # 1024 bytes -> well over 64 blocks
+    (root / "capped.bin").write_bytes(payload)
+
+    with TFTPClient(
+        ("127.0.0.1", srv.port),
+        {proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_WINDOWSIZE: 65535},
+        timeout=0.3,
+        retries=10,
+        dally_timeout=0.01,
+    ) as client:
+        data = client.get_to_memory("capped.bin")
+        assert data == payload and data.success
+        assert (
+            client.negotiated_opts[proto.TFTP_OPTION_WINDOWSIZE]
+            == proto.TFTP_WINDOWSIZE_CAP
+        )
+
+        uploaded = client.put_from_memory(payload, "capped-up.bin")
+        assert uploaded.success
+        assert (
+            client.negotiated_opts[proto.TFTP_OPTION_WINDOWSIZE]
+            == proto.TFTP_WINDOWSIZE_CAP
+        )
+    assert (root / "capped-up.bin").read_bytes() == payload
+
+
+def test_client_download_reacks_final_data_during_dally(server):
+    srv, root = server
+    payload = b"tiny"
+    (root / "tiny.bin").write_bytes(payload)
+    # Drop the client's first (and only) final ACK for block 1.  The server
+    # retransmits the final DATA block, and the client must stay up long
+    # enough to re-ACK it during dally.
+    rule = once_rule("c2s", proto.OP_ACK, 1, "drop")
+    with (
+        UDPProxy(("127.0.0.1", srv.port), rule) as proxy,
+        TFTPClient(
+            ("127.0.0.1", proxy.front_port),
+            {proto.TFTP_OPTION_BLKSIZE: 8},
+            timeout=0.05,
+            retries=10,
+            dally_timeout=0.2,
+        ) as client,
+    ):
+        data = client.get_to_memory("tiny.bin")
+    assert data == payload and data.success
+    acks = [
+        d
+        for direction, d in proxy.seen
+        if direction == "c2s" and opcode_and_block(d) == (proto.OP_ACK, 1)
+    ]
+    assert len(acks) >= 2
+
+
+def test_client_non_advancing_packets_hit_deadline():
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server_sock.bind(("127.0.0.1", 0))
+    server_sock.settimeout(2.0)
+    port = server_sock.getsockname()[1]
+    stop = threading.Event()
+
+    def fake_server():
+        try:
+            request, client_addr = server_sock.recvfrom(65535)
+        except OSError:
+            return
+        assert TFTPHelper.get_opcode(request) == proto.OP_RRQ
+        end = time.monotonic() + 0.8
+        while time.monotonic() < end and not stop.is_set():
+            try:
+                # Never send block 1: every packet is a non-advancing
+                # future DATA packet that must not reset retries/deadline.
+                server_sock.sendto(TFTPHelper.createDATA(2, b"x"), client_addr)
+            except OSError:
+                return
+            time.sleep(0.005)
+
+    thread = threading.Thread(target=fake_server, daemon=True)
+    thread.start()
+    try:
+        with TFTPClient(
+            ("127.0.0.1", port),
+            {proto.TFTP_OPTION_BLKSIZE: 8},
+            timeout=0.05,
+            retries=2,
+            dally_timeout=0,
+        ) as client:
+            started = time.monotonic()
+            data = client.get_to_memory("x")
+            elapsed = time.monotonic() - started
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+        server_sock.close()
+    assert not data.success
+    assert data.error
+    assert "deadline" in data.error.lower() or "timed out" in data.error.lower()
+    assert elapsed < 0.6
+
+
 def test_client_cli_legacy_get_put_and_argparse(server, tmp_path, monkeypatch, capsys):
     srv, root = server
     (root / "cli.txt").write_bytes(b"cli download")
     (tmp_path / "local.txt").write_bytes(b"cli upload")
     monkeypatch.chdir(tmp_path)
 
-    with TFTPClient(("127.0.0.1", srv.port), timeout=0.5, verbose=True) as client:
+    with TFTPClient(
+        ("127.0.0.1", srv.port), timeout=0.5, verbose=True, dally_timeout=0.01
+    ) as client:
         assert client.get(["cli.txt"]) is True
         assert (tmp_path / "cli.txt").read_bytes() == b"cli download"
         # Second get without -f refuses to overwrite.
