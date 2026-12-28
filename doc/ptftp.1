@@ -1,4 +1,4 @@
-.TH PTFTP 1 "2009 Jul 17"
+.TH PTFTP 1 "2026 Dec 28"
 .SH NAME
 ptftp \- A simple, pure-Python TFTP client.
 .SH SYNOPSIS
@@ -7,16 +7,16 @@ ptftp \- A simple, pure-Python TFTP client.
 [options]
 .SH DESCRIPTION
 .B ptftp
-is a simple, command-line TFTP client. Like
+is a simple, command-line TFTP client written in Python 3. Like
 .BR ptftpd "(1),"
 it fully complies to the TFTP protocol defined in RFC1350, and supports TFTP
-extensions from RFC2347, RFC2348 and RFC2349 to the exception of the timeout
-option.
+extensions from RFC2347, RFC2348, RFC2349 and RFC7440 to the exception of the
+timeout option.
 .PP
 .B ptftp
 connects to the TFTP server via UDP on the specified port, defaulting to the
-normal TFTP port 69. The transfer mode and transfer block size can also be
-adjusted (see
+normal TFTP port 69. The transfer mode, transfer block size and transfer
+window size can also be adjusted (see
 .B OPTIONS
 below for more details).
 .PP
@@ -62,6 +62,10 @@ or 'octet'.
 .RB \-b " BLKSIZE", " " \-\-blksize= "BLKSIZE"
 Set the transfer block size (defaults to 1400 bytes). Very low values have a
 dramatic effect on transfer performance as it forces TFTP packet fragmentation.
+.TP
+.RB \-w " WINDOWSIZE", " " \-\-windowsize= "WINDOWSIZE"
+Set the streaming window size in packets (defaults to 8). Values greater than
+1 enable the TFTP window size option from RFC7440.
 .SH COMMANDS
 When started,
 .B ptftp
@@ -86,6 +90,10 @@ Display or change the transfer mode to
 Display or change the transfer block size to
 .BR newsize "."
 .TP
+.RB w, " " windowsize " [newsize]"
+Display or change the transfer window size to
+.BR newsize "."
+.TP
 .RB g, " " get " " [-f] " filename"
 Get
 .B filename
@@ -100,8 +108,9 @@ Push
 .B filename
 to the server.
 .SH SEE ALSO
-ptftp(1)
+ptftpd(1)
 .SH AUTHORS
-.B ptftpd
-is written and maintained by Maxime Petazzoni <maxime.petazzoni@bulix.org>,
-with help from a few others. See the AUTHORS file for more information.
+.B ptftp
+is written and maintained by Maxime Petazzoni
+<maxime.petazzoni@bulix.org>, with help from a few others. See the AUTHORS
+file for more information.

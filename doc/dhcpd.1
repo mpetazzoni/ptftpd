@@ -1,4 +1,4 @@
-.TH DHCPD 1 "2009 Jul 21"
+.TH DHCPD 1 "2026 Dec 28"
 .SH NAME
 dhcpd \- A minimalistic, pure-Python DHCP server.
 .SH SYNOPSIS
@@ -7,10 +7,12 @@ dhcpd \- A minimalistic, pure-Python DHCP server.
 [options] <iface> <PXE boot filename>
 .SH DESCRIPTION
 .B dhcpd
-is a minimalistic DHCP server written in Python and designed to work in
+is a minimalistic DHCP server written in Python 3 and designed to work in
 conjunction with
 .BR ptftpd "(1)"
-from the Python TFTP tool suite. It listens on the given network interface for DHCP requests and serves IP addresses from the same subnet as the network segment it is listening to.
+from the pTFTPd tool suite. It listens on the given network interface for
+DHCP requests and serves IP addresses from the same subnet as the network
+segment it is listening to.
 .PP
 .B dhcpd
 also indicates to the DHCP clients which file they should use to boot (the PXE
@@ -25,6 +27,9 @@ and
 for example), it is simpler to use
 .BR pxed "(1)"
 which combines the two functions more elegantly.
+.PP
+.B dhcpd
+uses raw sockets and Linux interface ioctls, and therefore only runs on Linux.
 .SH OPTIONS
 .TP 15
 \-h, \-\-help
@@ -39,11 +44,29 @@ as this DHCP server.
 .RB \-g " ROUTER", " " \-\-gateway= "ROUTER"
 Specify the IP address of the default gateway for the DHCP clients.
 .TP
+.RB \-s " START\-END", " " \-\-scope= "START\-END"
+Restrict the pool of addresses offered to clients to the inclusive range
+.IR START \- END
+(for example 192.168.1.100\-192.168.1.199). Addresses in the range must be
+on the same subnet as the listening interface.
+.TP
+\-a, \-\-answer-all-dhcp-requests
+Answer all DHCP requests instead of only PXE client requests.
+.TP
+.RB \-n " NAME_SERVER", " " \-\-name-servers= "NAME_SERVER"
+Provide the given DNS server address to DHCP clients. The option may be
+repeated up to three times.
+.TP
+\-\-accept-known-clients
+Only answer DHCP requests from clients whose MAC address is already known to
+the server. Leases are tracked per client MAC address, so a known client is
+offered the same address for the life of its lease.
+.TP
 \-v, \-\-verbose
 Be verbose.
 Output information messages.
 .SH SEE ALSO
-ptftpd(1), pxed(1)
+bootpd(1), ptftpd(1), pxed(1)
 .SH AUTHORS
 .B dhcpd
 was contributed by David Anderson <dave@natulte.net> and is maintained by
