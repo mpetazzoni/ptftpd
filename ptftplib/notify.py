@@ -52,7 +52,9 @@ class NullEngine(logging.Handler):
 
     @staticmethod
     def install(logger):
-        logger.addHandler(NullEngine())
+        handler = NullEngine()
+        logger.addHandler(handler)
+        return handler
 
 
 class StreamEngine(logging.StreamHandler):
@@ -81,6 +83,7 @@ class StreamEngine(logging.StreamHandler):
                 fmt='%(message)s'):
         handler = StreamEngine(stream, loglevel, fmt)
         logger.addHandler(handler)
+        return handler
 
 
 class DetailFilter(logging.Filter):
@@ -116,6 +119,7 @@ class DetailledStreamEngine(StreamEngine):
         handler = DetailledStreamEngine(stream, loglevel, fmt)
         handler.addFilter(DetailFilter())
         logger.addHandler(handler)
+        return handler
 
 
 class CallbackEngine(logging.Handler):
@@ -156,6 +160,7 @@ class CallbackEngine(logging.Handler):
         handler = CallbackEngine(callbacks)
         handler.addFilter(DetailFilter())
         logger.addHandler(handler)
+        return handler
 
 
 def getLogger(name):
@@ -167,4 +172,6 @@ def getLogger(name):
 
     l = logging.getLogger(name)
     l.setLevel(logging.DEBUG)
+    if not l.handlers:
+        l.addHandler(NullEngine())
     return l

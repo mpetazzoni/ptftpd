@@ -19,6 +19,7 @@
 
 import errno
 import os
+import re
 import time
 
 from . import proto
@@ -31,14 +32,57 @@ STATE_RECV_ACK = 16
 STATE_ERROR = 32
 
 STATE_TIMEOUT_SECS = 10
+STATE_RETRANSMIT_TIMEOUT = 1.0
+STATE_MAX_RETRIES = 5
+
+_BLOCK_HALF = 0x8000
 
 
-class TFTPState(object):
+def resolve_path(root, filename):
+    """Resolve ``filename`` safely inside ``root``.
+
+    Backslash separators (as sent by some Windows clients) are treated as
+    path separators on every platform, leading slashes are stripped, and the
+    result is canonicalized with realpath and verified with commonpath.  This
+    rejects both ``..`` traversal, symlink escapes and sibling-prefix paths
+    (``/root-evil`` when root is ``/root``).
+
+    Raises:
+      ValueError: if the resulting path is not inside root.
     """
-    This class represents a peer's state. Because SocketServer is not
-    stateful, we use a global state registry of TFTPState objects to
-    keep track of each request's state through the life of a connexion
-    with a client.
+
+    if filename is None or '\x00' in filename:
+        raise ValueError('invalid path')
+
+    root_abs = os.path.realpath(os.path.abspath(root))
+    normalized = filename.replace('\\', '/')
+
+    # Reject Windows drive-letter paths (absolute or drive-relative); they
+    # would escape the TFTP root on Windows, and are meaningless elsewhere.
+    if re.match(r'^[A-Za-z]:', normalized):
+        raise ValueError('absolute paths are not allowed')
+
+    normalized = normalized.lstrip('/')
+    if not normalized:
+        raise ValueError('empty path')
+
+    candidate = os.path.realpath(os.path.join(root_abs, normalized))
+    try:
+        common = os.path.commonpath([root_abs, candidate])
+    except ValueError as exc:
+        raise ValueError('path outside of root') from exc
+    if common != root_abs:
+        raise ValueError('path outside of root')
+    return candidate
+
+
+class TFTPState:
+    """
+    This class represents a peer's state.
+
+    Because the datagram server is not stateful, we use a global state
+    registry of TFTPState objects to keep track of each request's state
+    through the life of a connection with a client.
     """
 
     def __init__(self, peer, op, path, filename, mode, loop_packet=True):
@@ -48,21 +92,33 @@ class TFTPState(object):
         Args:
           peer (tuple): a tuple (ip, port) describing the peer.
           op (integer): the operation this state refers to.
-          path (string): the server root path.
+          path (string): the server root path (empty for client states).
           filename (string): the relative path of the used file.
           mode (string): the transfer mode requested.
-          loop_packet (boolean): activate packet number wraparound.
+          loop_packet (boolean): kept for API compatibility; 16-bit block
+            number wraparound is always performed as required by the
+            protocol.
         Returns:
           A new, initialized TFTPState object with the options parsed.
         """
 
         (self.peer, self.op, self.path, self.filename, self.mode) = \
             (peer, op, path, filename, mode)
-        self.filepath = os.path.abspath(os.path.join(self.path, self.filename))
+        self.path_valid = True
+        if path:
+            try:
+                self.filepath = resolve_path(path, filename)
+            except ValueError:
+                self.path_valid = False
+                self.filepath = ''
+        else:
+            self.filepath = filename
 
         self.tid = None                     # Transfer ID
         self.file = None                    # File object to read from or
                                             # write to
+        self.owns_file = True               # Close self.file when done
+        self.remove_on_purge = False        # Delete self.filepath on purge
         self.filesize = 0                   # File size in bytes
         self.state = None                   # Current transaction state
                                             # (send/recv/last/error)
@@ -73,28 +129,49 @@ class TFTPState(object):
             proto.TFTP_OPTION_BLKSIZE: proto.TFTP_DEFAULT_PACKET_SIZE,
             proto.TFTP_OPTION_WINDOWSIZE: proto.TFTP_DEFAULT_WINDOW_SIZE,
         }
+        self.oack_opts = None               # Options to echo in an OACK
 
-        self.last_seen = time.time()
+        now = time.time()
+        self.last_seen = now
+        self.last_activity = time.monotonic()
+        self.last_sent_time = None
+        self.retransmit_count = 0
 
         self.packetnum = None               # Current data packet number
         self.last_acked = 0                 # Packet number of the last acked
                                             # DATA packet
-        self.loop_packetnum = loop_packet   # Packet number wraparound toggle
-        self.total_packets = 0              # Total number of data packets sent
+        self.loop_packetnum = loop_packet   # Kept for compatibility
+        self.total_packets = 0              # Number of data packets sent
                                             # or received
         self.error = None                   # TFTP error code to send
-                                            # (if state == error)
         self.data = None
-        self.tosend = bytes()
+        self.tosend = b''
+
+        # Sender internals
+        self._next_block = 1
+        self._last_sent_block = 0
+        self._sent = []                     # [(blocknum, packet_bytes), ...]
+        self._final_block = None
+        self._eof = False
+        self._encode_pending = b''
+        self._dup_ack_retransmitted = False
+
+        # Receiver internals
+        self._ack_count = 0
+        self._last_ack_sent = None
+        self._last_received = None
+        self._decode_pending = b''
+        self._initial_response = None
+        self.dally_until = None
 
     def extra(self, state):
-        """Build an extra information dictionnary we can pass to logging
+        """Build an extra information dictionary we can pass to logging
         functions when necessary.
 
         Args:
             state (notify state): a transfer state (see notify module).
 
-        Returns a dictionnary containing the host, port, file and state
+        Returns a dictionary containing the host, port, file and state
         mappings.
         """
         return {'host': self.peer[0],
@@ -104,18 +181,14 @@ class TFTPState(object):
                 'state': state}
 
     def __del__(self):
-        if not self.file:
-            return
-
         try:
-            self.file.close()
-        except AttributeError:
+            self.close_file()
+        except Exception:
             pass
 
     def __str__(self):
-        s = "TFTPState/%s for %s<%s>\n" % (proto.TFTP_OPS[self.op],
-                                           self.peer,
-                                           self.tid)
+        op = proto.TFTP_OPS.get(self.op, self.op)
+        s = "TFTPState/%s for %s<%s>\n" % (op, self.peer, self.tid)
         s += "  filepath: %s\n" % self.filepath
         s += "  mode : %s\n" % self.mode
         s += "  state: %s\n" % self.state
@@ -126,17 +199,30 @@ class TFTPState(object):
     def __repr__(self):
         return self.__str__()
 
+    def close_file(self):
+        """Close the associated file if this state owns it."""
+        if self.file is None or not self.owns_file:
+            return
+        try:
+            if not getattr(self.file, 'closed', False):
+                self.file.close()
+        except (AttributeError, OSError):
+            pass
+
     def purge(self):
         """
-        Remove the used file on demand.
+        Remove the used file on demand (for failed uploads, for example).
         """
 
-        if self.filepath and self.file:
+        self.close_file()
+        if self.filepath and self.remove_on_purge:
             try:
                 os.remove(self.filepath)
+                self.remove_on_purge = False
                 return True
             except OSError:
                 return False
+        return False
 
     def ping(self):
         """
@@ -144,136 +230,389 @@ class TFTPState(object):
         """
 
         self.last_seen = time.time()
+        self.last_activity = time.monotonic()
+        self.retransmit_count = 0
+
+    def mark_sent(self):
+        """Record that packets were just sent on this transfer."""
+        now = time.monotonic()
+        self.last_sent_time = now
+        self.last_activity = now
+
+    def should_retransmit(self, now, timeout):
+        last = self.last_activity or 0.0
+        return (now - last) >= timeout
+
+    def get_timeout(self, default=STATE_RETRANSMIT_TIMEOUT):
+        value = self.opts.get(proto.TFTP_OPTION_TIMEOUT)
+        if value is None:
+            return default
+        try:
+            return max(0.01, float(value))
+        except (TypeError, ValueError):
+            return default
 
     def set_opts(self, opts):
         """
         Set this state options.
 
         Args:
-          opts (dict): a dictionnary of validated options.
+          opts (dict): a dictionary of validated options.
         """
 
         if not opts:
             return
 
-        if opts.get(proto.TFTP_OPTION_TSIZE) == 0:
-            opts[proto.TFTP_OPTION_TSIZE] = self.filesize
+        new_opts = dict(opts)
+        if proto.TFTP_OPTION_TSIZE in new_opts and \
+                new_opts[proto.TFTP_OPTION_TSIZE] == 0:
+            new_opts[proto.TFTP_OPTION_TSIZE] = self.filesize
 
-        self.opts = opts
+        if proto.TFTP_OPTION_BLKSIZE not in new_opts:
+            new_opts[proto.TFTP_OPTION_BLKSIZE] = \
+                proto.TFTP_DEFAULT_PACKET_SIZE
+        if proto.TFTP_OPTION_WINDOWSIZE not in new_opts:
+            new_opts[proto.TFTP_OPTION_WINDOWSIZE] = \
+                proto.TFTP_DEFAULT_WINDOW_SIZE
 
-    def next(self):
+        self.opts = new_opts
+
+    def error_packet(self):
+        err = self.error
+        if err is None:
+            err = proto.ERROR_UNDEF
+        return proto.TFTPHelper.createERROR(err)
+
+    def create_oack_packet(self):
+        opts = self.oack_opts if self.oack_opts is not None else self.opts
+        return proto.TFTPHelper.createOACK(opts)
+
+    # ------------------------------------------------------------------
+    # Sending side (server serving a RRQ, or client performing a WRQ)
+    # ------------------------------------------------------------------
+
+    def start_sending(self):
+        """Start sending the first DATA window.
+
+        Returns the list of packets to send (may be empty if we are not in a
+        sending state).
         """
-        Returns the next packet to be sent depending on this state.
+        if self.state == STATE_SEND_OACK:
+            return [self.create_oack_packet()]
+        if self.state not in (STATE_SEND,):
+            return []
+        if self._sent or self._final_block is not None:
+            return []
+        return self._fill_window()
 
-        Args:
-          None.
-        Returns:
-          The next packet to be sent, as a string (built through TFTPHelper)
-          or None if no action is required.
+    def _error_packets(self, code):
+        self.state = STATE_ERROR
+        self.error = code
+        return [proto.TFTPHelper.createERROR(code)]
+
+    def _read_next_block(self, blksize):
+        if self.mode != 'netascii':
+            return self.file.read(blksize)
+
+        out = bytearray(self._encode_pending)
+        self._encode_pending = b''
+        while len(out) < blksize and not self._eof:
+            chunk = self.file.read(max(blksize, 512))
+            if not chunk:
+                self._eof = True
+                break
+            out += proto.octet_to_netascii(chunk)
+
+        if len(out) > blksize:
+            data = bytes(out[:blksize])
+            self._encode_pending = bytes(out[blksize:])
+            return data
+        return bytes(out)
+
+    def _fill_window(self):
+        blksize = int(self.opts.get(proto.TFTP_OPTION_BLKSIZE,
+                                    proto.TFTP_DEFAULT_PACKET_SIZE))
+        windowsize = max(1, int(self.opts.get(
+            proto.TFTP_OPTION_WINDOWSIZE, proto.TFTP_DEFAULT_WINDOW_SIZE)))
+        packets = []
+
+        if self._final_block is not None:
+            return packets
+        if self.file is None:
+            return self._error_packets(proto.ERROR_UNDEF)
+
+        while len(self._sent) < windowsize and self._final_block is None:
+            try:
+                data = self._read_next_block(blksize)
+            except OSError:
+                return self._error_packets(proto.ERROR_UNDEF)
+
+            blocknum = self._next_block
+            packet = proto.TFTPHelper.createDATA(blocknum, data)
+            self._sent.append((blocknum, packet))
+            self._last_sent_block = blocknum
+            self.packetnum = blocknum
+            self.total_packets += 1
+            self._next_block = (blocknum + 1) & proto.TFTP_PACKETNUM_MASK
+
+            if len(data) < blksize:
+                self._final_block = blocknum
+                self.state = STATE_SEND_LAST
+                self.close_file()
+                packets.append(packet)
+                break
+            packets.append(packet)
+
+        return packets
+
+    def ack_received(self, num):
+        """Handle an ACK received by the sending side.
+
+        Returns the list of packets to send in response.  Duplicate (old)
+        ACKs cause retransmission of the current unacknowledged window
+        instead of advancing the transfer; invalid future ACKs abort with an
+        error packet.
         """
-
         self.ping()
 
-        if self.state == STATE_SEND:
-            return self.__next_send()
-        elif self.state == STATE_SEND_OACK:
-            return self.__next_send_oack()
-        elif self.state == STATE_RECV:
-            return self.__next_recv()
-        elif self.state == STATE_RECV_ACK:
-            return self.__next_recv_ack()
-        elif self.state == STATE_ERROR:
-            return self.__next_error()
+        if self.state == STATE_SEND_OACK:
+            if num != 0:
+                self.state = STATE_ERROR
+                self.error = proto.ERROR_ILLEGAL_OP
+                return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
+            self.state = STATE_SEND
+            return self._fill_window()
 
-        return None
+        if self.state not in (STATE_SEND, STATE_SEND_LAST):
+            self.state = STATE_ERROR
+            self.error = proto.ERROR_ILLEGAL_OP
+            return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
 
-    def __next_send(self):
-        blksize = self.opts[proto.TFTP_OPTION_BLKSIZE]
-        fromfile = self.file.read(blksize - len(self.tosend))
+        if not self._sent:
+            if num == 0:
+                self.last_acked = 0
+                self._dup_ack_retransmitted = False
+                return self._fill_window()
+            if num == self.last_acked:
+                return []
+            self.state = STATE_ERROR
+            self.error = proto.ERROR_ILLEGAL_OP
+            return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
 
-        # Convert LF to CRLF if needed
-        if self.mode == 'netascii':
-            fromfile = proto.OCTET_TO_NETASCII.sub(b'\r\n', fromfile)
+        index = None
+        for i, (blocknum, _packet) in enumerate(self._sent):
+            if blocknum == num:
+                index = i
+                break
 
-        self.data = self.tosend + fromfile
-        self.tosend = bytes()
+        if index is not None:
+            del self._sent[:index + 1]
+            self.last_acked = num
+            self._dup_ack_retransmitted = False
+            if self._final_block is not None and \
+                    num == self._final_block and not self._sent:
+                self.done = True
+                self.close_file()
+                return []
+            if self.state == STATE_SEND:
+                return self._fill_window()
+            return []
 
-        self.packetnum += 1
-        self.total_packets += 1
+        # Not in the current window: duplicate old ACK?
+        is_duplicate = (num == self.last_acked)
+        if not is_duplicate:
+            diff = (num - self.last_acked) & proto.TFTP_PACKETNUM_MASK
+            is_duplicate = diff >= _BLOCK_HALF
 
-        # Packet number wraparound
-        if self.packetnum == proto.TFTP_PACKETNUM_MAX and self.loop_packetnum:
-            self.packetnum = proto.TFTP_PACKETNUM_RESET
+        if is_duplicate:
+            # Retransmit the current unacknowledged window rather than
+            # advancing the stream (fixes issue #30).  Only do this once per
+            # acknowledged window so duplicate ACK storms cannot cause a
+            # retransmission amplification loop.
+            if self._dup_ack_retransmitted:
+                return []
+            self._dup_ack_retransmitted = True
+            return self.retransmit_packets()
 
-        data_len = len(self.data)
-        if data_len > blksize:
-            self.tosend = self.data[blksize:]
-            self.data = self.data[:blksize]
-        elif data_len < blksize:
-            self.file.close()
-            self.state = STATE_SEND_LAST
+        self.state = STATE_ERROR
+        self.error = proto.ERROR_ILLEGAL_OP
+        return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
 
-        packet = proto.TFTPHelper.createDATA(self.packetnum, self.data)
+    # ------------------------------------------------------------------
+    # Receiving side (server receiving a WRQ, or client download)
+    # ------------------------------------------------------------------
 
-        # If the window hasn't been completed yet, send the DATA packet
-        # and provide a continuation for the next DATA packet to send in the
-        # window.
-        next_window = self.last_acked + self.opts[proto.TFTP_OPTION_WINDOWSIZE]
-        if self.state == STATE_SEND and self.packetnum < next_window:
-            return packet, self.next
+    def _decode_netascii_piece(self, data, final=False):
+        buf = self._decode_pending + data
+        self._decode_pending = b''
+        out = bytearray()
+        i = 0
+        n = len(buf)
+        while i < n:
+            byte = buf[i]
+            if byte == 0x0D:
+                if i + 1 < n:
+                    nxt = buf[i + 1]
+                    if nxt == 0x0A:
+                        out.append(0x0A)
+                        i += 2
+                        continue
+                    if nxt == 0x00:
+                        out.append(0x0D)
+                        i += 2
+                        continue
+                    out.append(0x0D)
+                    i += 1
+                    continue
+                if final:
+                    out.append(0x0D)
+                    i += 1
+                    continue
+                self._decode_pending = b'\r'
+                i += 1
+                break
+            out.append(byte)
+            i += 1
+        return bytes(out)
 
-        # Otherwise just send this DATA packet and we'll wait for the client to
-        # reply with a ACK.
-        return packet
+    def handle_data(self, num, data):
+        """Handle a DATA packet received by the receiving side.
 
-    def __next_send_oack(self):
-        self.state = STATE_SEND if self.op == proto.OP_RRQ else STATE_RECV
-        return proto.TFTPHelper.createOACK(self.opts)
-
-    def __next_recv_ack(self):
-        self.state = STATE_RECV
-        return proto.TFTPHelper.createACK(0)
-
-    def __next_recv(self):
-        # Convert CRLF to LF if needed
-        if self.mode == 'netascii':
-            self.data = proto.NETASCII_TO_OCTET.sub('\n', self.data)
-
-        data_len = len(self.data)
-        if data_len < self.opts[proto.TFTP_OPTION_BLKSIZE]:
-            self.done = True
-
-        try:
-            self.filesize += len(self.data)
-            self.file.write(self.data)
-        except IOError as e:
-            self.file.close()
-            if e.errno == errno.ENOSPC:
-                return proto.TFTPHelper.createERROR(proto.ERROR_DISK_FULL)
-            else:
-                print('Undefined error occured: {}!'
-                      .format(errno.errorcode[e.errno]))
-                return proto.TFTPHelper.createERROR(proto.ERROR_UNDEF)
+        Returns the list of packets to send in response (ACK(s) or an ERROR
+        if writing failed).
+        """
+        if self.state not in (STATE_RECV,):
+            self.state = STATE_ERROR
+            self.error = proto.ERROR_ILLEGAL_OP
+            return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
 
         if self.done:
-            self.file.close()
+            if num == self.packetnum:
+                return [proto.TFTPHelper.createACK(num)]
+            return []
 
-        packetnum = self.packetnum
+        blksize = int(self.opts.get(proto.TFTP_OPTION_BLKSIZE,
+                                    proto.TFTP_DEFAULT_PACKET_SIZE))
+        if len(data) > blksize:
+            self.state = STATE_ERROR
+            self.error = proto.ERROR_ILLEGAL_OP
+            return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
 
-        # Compute next packet number
-        if not self.done:
-            self.packetnum += 1
+        if self.packetnum is None:
+            self.packetnum = 1
+
+        expected = self.packetnum
+        diff = (num - expected) & proto.TFTP_PACKETNUM_MASK
+
+        if diff == 0:
+            self.ping()
+            self.data = data
+            final = len(data) < blksize
+            if self.mode == 'netascii':
+                write_data = self._decode_netascii_piece(data, final=final)
+            else:
+                write_data = data
+
+            try:
+                if self.file is not None and write_data:
+                    self.file.write(write_data)
+                self.filesize += len(write_data)
+            except OSError as exc:
+                self.close_file()
+                if exc.errno == errno.ENOSPC:
+                    return self._error_packets(proto.ERROR_DISK_FULL)
+                return self._error_packets(proto.ERROR_UNDEF)
+
             self.total_packets += 1
+            self._last_received = num
+            self._ack_count += 1
+            windowsize = max(1, int(self.opts.get(
+                proto.TFTP_OPTION_WINDOWSIZE,
+                proto.TFTP_DEFAULT_WINDOW_SIZE)))
 
-        # Packet number wraparound
-        if self.packetnum == proto.TFTP_PACKETNUM_MAX and self.loop_packetnum:
-            self.packetnum = proto.TFTP_PACKETNUM_RESET
+            if final:
+                self.packetnum = num
+                self.done = True
+                self.state = STATE_RECV
+                self.remove_on_purge = False
+                self.close_file()
+                self._last_ack_sent = num
+                return [proto.TFTPHelper.createACK(num)]
 
-        # Only return a ACK if the window size has been reached, or when done
-        next_window = self.last_acked + self.opts[proto.TFTP_OPTION_WINDOWSIZE]
-        if self.done or packetnum >= next_window:
-            self.last_acked = packetnum
-            return proto.TFTPHelper.createACK(packetnum)
+            self.packetnum = (num + 1) & proto.TFTP_PACKETNUM_MASK
+            if self._ack_count >= windowsize:
+                self._ack_count = 0
+                self._last_ack_sent = num
+                return [proto.TFTPHelper.createACK(num)]
+            return []
 
-    def __next_error(self):
-        return proto.TFTPHelper.createERROR(self.error)
+        if diff >= _BLOCK_HALF:
+            # Duplicate or already-received block: re-acknowledge without
+            # writing the data again.  Only re-send the ACK for the block
+            # that was actually acknowledged (the end of the previous
+            # window), to avoid ACK storms on window retransmissions.
+            if self._ack_count == 0 and self._last_ack_sent is not None \
+                    and num == self._last_ack_sent:
+                return [proto.TFTPHelper.createACK(self._last_ack_sent)]
+            if self._last_received is None and \
+                    self._initial_response is not None:
+                return [self._initial_response]
+            return []
+
+        # Out-of-order future packet: ignore it, the sender will retransmit.
+        return []
+
+    # ------------------------------------------------------------------
+    # Retransmission and compatibility API
+    # ------------------------------------------------------------------
+
+    def retransmit_packets(self):
+        """Return the packets to resend when a timeout expires."""
+        if self.state == STATE_ERROR:
+            return [self.error_packet()]
+        if self.state == STATE_SEND_OACK:
+            return [self.create_oack_packet()]
+        if self.state in (STATE_SEND, STATE_SEND_LAST):
+            if self._sent:
+                return [packet for _num, packet in self._sent]
+            return []
+        if self._last_ack_sent is not None:
+            return [proto.TFTPHelper.createACK(self._last_ack_sent)]
+        if self._last_received is None and \
+                self._initial_response is not None:
+            return [self._initial_response]
+        return []
+
+    def next(self):
+        """Compatibility helper returning the next packet to send.
+
+        New code should use the explicit start_sending/ack_received/
+        handle_data/retransmit_packets methods.
+        """
+        self.ping()
+
+        if self.state == STATE_ERROR:
+            return self.error_packet()
+        if self.state == STATE_SEND_OACK:
+            return self.create_oack_packet()
+        if self.state == STATE_RECV_ACK:
+            self.state = STATE_RECV
+            return proto.TFTPHelper.createACK(0)
+        if self.state in (STATE_SEND, STATE_SEND_LAST):
+            packets = self._fill_window()
+            if not packets:
+                return None
+            return self._chain_packets(packets)
+        return None
+
+    @staticmethod
+    def _chain_packets(packets):
+        if len(packets) == 1:
+            return packets[0]
+        first = packets[0]
+        rest = packets[1:]
+
+        def continuation():
+            return TFTPState._chain_packets(rest)
+
+        return first, continuation

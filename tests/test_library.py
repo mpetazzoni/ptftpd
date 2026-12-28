@@ -1,0 +1,161 @@
+# coding=utf-8
+"""Tests for the public library API and CLI entry points."""
+
+import errno
+import io
+import socket
+
+import pytest
+
+import ptftplib
+from ptftplib import (
+    TFTPClient,
+    TFTPHelper,
+    TFTPState,
+    TFTPServer,
+    TFTPTransferError,
+    TransferBytes,
+    TransferResult,
+    client,
+    notify,
+    proto,
+    state,
+    tftpserver,
+)
+
+
+def test_public_imports_and_lazy_attributes():
+    for name in ('TFTPServer', 'TFTPClient', 'TransferResult',
+                 'TransferBytes', 'TFTPTransferError', 'TFTPHelper',
+                 'TFTPState', 'client', 'get_ip_config_for_iface',
+                 'get_max_udp_datagram_size'):
+        assert hasattr(ptftplib, name), name
+        assert name in ptftplib.__all__
+    assert TFTPHelper is proto.TFTPHelper
+    assert TFTPState is state.TFTPState
+    import ptftplib.tftpclient as tc_mod
+    import ptftplib.tftpserver as ts_mod
+    assert tc_mod.TFTPClient is TFTPClient
+    assert ts_mod.TFTPServer is TFTPServer
+
+
+def test_client_factory_context_manager_and_raise_on_error(tmp_path):
+    root = tmp_path / 'root'
+    root.mkdir()
+    (root / 'file.txt').write_bytes(b'library api')
+    srv = TFTPServer('127.0.0.1', str(root), port=0)
+    srv.start()
+    try:
+        c = client(host='127.0.0.1', port=srv.port,
+                   exts={proto.TFTP_OPTION_BLKSIZE: 16},
+                   timeout=0.5)
+        assert isinstance(c, TFTPClient)
+        with c as opened:
+            assert opened is c
+            assert c.sock is not None
+            data = c.get_to_memory('file.txt')
+            assert data == b'library api'
+            assert data.success
+            assert isinstance(data, TransferBytes)
+            assert isinstance(data.result, TransferResult)
+            assert c.get_to_memory('file.txt').filesize == len(b'library api')
+            with pytest.raises(TFTPTransferError) as excinfo:
+                c.get_to_memory('missing', raise_on_error=True)
+            assert excinfo.value.error_code == proto.ERROR_FILE_NOT_FOUND
+            result = c.put_from_memory(b'hello', 'up.txt')
+            assert result.success
+            with pytest.raises(TFTPTransferError):
+                c.put_from_memory(
+                    b'again', 'up.txt', raise_on_error=True)
+        # close is idempotent and finish is an alias.
+        c.close()
+        c.close()
+        c.finish()
+    finally:
+        srv.stop()
+
+
+def test_notify_engines_return_installable_handlers():
+    logger = notify.getLogger('tftpd-test')
+    assert logger.handlers
+    stream = notify.StreamEngine.install(logger, stream=io.StringIO(),
+                                         loglevel=100)
+    try:
+        assert stream in logger.handlers
+    finally:
+        logger.removeHandler(stream)
+    callback = notify.CallbackEngine.install(logger, {})
+    try:
+        assert callback in logger.handlers
+    finally:
+        logger.removeHandler(callback)
+    null = notify.NullEngine.install(logger)
+    try:
+        assert null in logger.handlers
+    finally:
+        logger.removeHandler(null)
+
+
+def test_server_cli_argument_parser_and_main_errors(tmp_path, monkeypatch,
+                                                    capsys):
+    assert tftpserver.main(['--help']) == 0
+    out = capsys.readouterr().out
+    for flag in ('--rfc1350', '--port', '--verbose', '--debug'):
+        assert flag in out
+
+    parser = tftpserver.build_arg_parser()
+    opts = parser.parse_args([
+        '127.0.0.1', str(tmp_path), '-p', '6969', '-v', '-r'])
+    assert opts.iface == '127.0.0.1'
+    assert opts.root == str(tmp_path)
+    assert opts.port == 6969
+    assert opts.loglevel == tftpserver.logging.INFO
+    assert opts.strict_rfc1350 is True
+    opts = parser.parse_args(['127.0.0.1', str(tmp_path), '-D'])
+    assert opts.loglevel == tftpserver.logging.DEBUG
+
+    # Configuration errors are reported as clean text, not e.args tuples.
+    rc = tftpserver.main(['127.0.0.1', str(tmp_path / 'no-such-root')])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert 'TFTP server configuration error' in err
+    assert "('" not in err
+
+    # Socket bind errors (e.g. port in use) are formatted cleanly too.
+    def raise_bind_error(*args, **kwargs):
+        raise OSError(errno.EADDRINUSE, 'Address already in use')
+
+    monkeypatch.setattr(tftpserver, 'TFTPServer', raise_bind_error)
+    rc = tftpserver.main(['127.0.0.1', str(tmp_path), '-p', '69'])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert 'Error creating a listening socket on port 69' in err
+    assert 'Address already in use' in err
+    assert 'EADDRINUSE' in err
+
+
+def test_incomplete_wrq_cleaned_up_on_server_close(tmp_path):
+    root = tmp_path / 'root'
+    root.mkdir()
+    srv = TFTPServer('127.0.0.1', str(root), port=0)
+    srv.start()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(('127.0.0.1', 0))
+    sock.settimeout(1.0)
+    try:
+        sock.sendto(
+            TFTPHelper.createWRQ(
+                'partial.bin', 'octet', {proto.TFTP_OPTION_BLKSIZE: 8}),
+            ('127.0.0.1', srv.port))
+        data, _ = sock.recvfrom(65535)
+        assert TFTPHelper.get_opcode(data) == proto.OP_OACK
+        sock.sendto(TFTPHelper.createDATA(1, b'12345678'),
+                    ('127.0.0.1', srv.port))
+        data, _ = sock.recvfrom(65535)
+        assert TFTPHelper.get_opcode(data) == proto.OP_ACK
+        assert (root / 'partial.bin').exists()
+        srv.server_close()
+        assert not (root / 'partial.bin').exists()
+    finally:
+        sock.close()
+        srv.stop()
