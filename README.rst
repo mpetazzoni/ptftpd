@@ -43,9 +43,10 @@ RFC 1350 mode
 -------------
 
 Transfers support RFC 2349 timeout and transfer size options, RFC 7440
-windowing, and 16-bit block number wraparound for files of any size. Pass
-``--rfc1350`` to ``ptftpd`` or ``ptftp`` to disable TFTP option extensions;
-16-bit block number wraparound still applies.
+windowing (negotiated windows are capped at 64 packets), and 16-bit block
+number wraparound for files of any size. Pass ``--rfc1350`` to ``ptftpd`` or
+``ptftp`` to disable TFTP option extensions; 16-bit block number wraparound
+still applies.
 
 TFTP server
 -----------
@@ -69,10 +70,10 @@ TFTP client
     tftp> put local.bin
     tftp> quit
 
-Defaults are octet mode, 1400-byte blocks, window size 8 and port 69. Use
-``-m``, ``-b``, ``-w``, ``-p`` and ``-r`` to change them, or the interactive
-``mode``, ``blksize`` and ``windowsize`` commands. Use ``get -f`` to
-overwrite a local file.
+Defaults are octet mode, 1400-byte blocks, window size 8 (capped at 64) and
+port 69. Use ``-m``, ``-b``, ``-w``, ``-p`` and ``-r`` to change them, or the
+interactive ``mode``, ``blksize`` and ``windowsize`` commands. Use ``get -f``
+to overwrite a local file.
 
 DHCP and BOOTP
 --------------
@@ -87,10 +88,13 @@ DHCP and BOOTP
 ``-n`` (up to three times) sets DNS servers, ``-t`` the TFTP server and ``-g``
 the gateway. ``-v`` and ``-D`` control logging.
 
-Leases expire automatically and are tracked per MAC address. With
-``--accept-known-clients``, non-PXE requests from MACs previously seen making a
-PXE request are also answered. ``bootpd`` is the BOOTP equivalent, with
-``-t``, ``-g``, ``-v`` and ``-D``.
+Leases expire automatically and are tracked per MAC address. ``dhcpd`` ignores
+requests naming another server identifier and NAKs DHCPREQUESTs for
+unavailable or out-of-scope addresses; ``bootpd`` reuses MAC-based allocations
+while active. With ``--accept-known-clients``, non-PXE requests from MACs
+previously seen making a PXE request are also answered. IPv4 options for
+``-t``, ``-g`` and ``-n`` are validated at startup; ``bootpd`` accepts ``-t``,
+``-g``, ``-v`` and ``-D``.
 
 PXE quick start
 ---------------
@@ -130,7 +134,9 @@ Library API
 
 A handler may return bytes, a readable file object or a ``(source, size)``
 tuple; ``None`` means not found. Use ``server.start()``/``server.stop()`` for
-a background thread.
+a background thread. With ``allow_overwrite=True``, uploads go to a temporary
+file and atomically replace the target only after completion; failed or aborted
+uploads preserve the existing file.
 
 .. code:: python
 

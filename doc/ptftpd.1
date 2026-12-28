@@ -8,9 +8,9 @@ ptftpd \- Full-featured pure-Python TFTP server
 .B ptftpd
 serves a TFTP root directory on UDP port 69 by default. It supports RFC 1350,
 the option extension (RFC 2347), block size (RFC 2348), timeout interval and
-transfer size (RFC 2349), and window size (RFC 7440) options, including
-16-bit block number wraparound for large files. The root is a jail: paths
-outside it are refused.
+transfer size (RFC 2349), and window size (RFC 7440, capped at 64 packets)
+options, including 16-bit block number wraparound for large files. The root is
+a jail: paths outside it are refused.
 .PP
 The interface may be a network interface name, IPv4 address, resolvable
 hostname, or

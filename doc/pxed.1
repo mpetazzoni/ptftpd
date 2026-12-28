@@ -11,8 +11,10 @@ runs
 and
 .BR ptftpd "(1)
 together for PXE booting. It accepts the DHCP options plus the TFTP root
-directory and boot filename. It uses Linux raw sockets and interface ioctls
-and runs on Linux only.
+directory and boot filename; DHCP NAK/server-id handling matches
+.BR dhcpd "(1),"
+and IPv4 options are validated at startup. It uses Linux raw sockets and
+interface ioctls and runs on Linux only.
 .SH OPTIONS
 .TP 15
 \-h, \-\-help

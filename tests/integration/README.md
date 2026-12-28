@@ -43,9 +43,9 @@ Coverage (veth server side `10.23.45.1/24`, tests skip without `ip`, root or
 
 - `ptftpd` on port 69: RRQ and WRQ with options through the wire client.
 - `dhcpd` with `-s` and `-n`: DHCPOFFER/DHCPACK, scope, bootfile, `siaddr`,
-  subnet, router, server ID, DNS, lease time, same-MAC lease reuse,
-  out-of-scope requests rejected, non-PXE ignored by default, and
-  `--accept-known-clients` handling.
-- `bootpd`: BOOTPREPLY fields and IP/UDP checksums.
+  subnet, router, server ID, DNS, lease time, same-MAC lease reuse and renew,
+  NAK for out-of-scope or other-client requests, ignored server-id mismatch,
+  non-PXE ignored by default, and `--accept-known-clients` handling.
+- `bootpd`: BOOTPREPLY fields, IP/UDP checksums and same-MAC address reuse.
 - `pxed`: DHCP gives the bootfile/TFTP server, then a port-69 TFTP RRQ fetches
   and verifies the file.

@@ -8,8 +8,8 @@ ptftp \- Interactive pure-Python TFTP client
 .B ptftp
 is an interactive TFTP client supporting RFC 1350, the option extension
 (RFC 2347), block size (RFC 2348), timeout interval and transfer size
-(RFC 2349), and window size (RFC 7440) options. Block numbers wrap at 65535
-for large transfers; disable option extensions with
+(RFC 2349), and window size (RFC 7440, capped at 64 packets) options. Block
+numbers wrap at 65535 for large transfers; disable option extensions with
 .BR \-r
 (block wraparound still applies).
 It connects to UDP port 69 by default and presents a
@@ -38,7 +38,7 @@ Transfer mode, netascii or octet (default: octet).
 Block size in bytes (default: 1400).
 .TP
 .RB \-w " WINDOWSIZE", " " \-\-windowsize= "WINDOWSIZE"
-Streaming window size in packets (default: 8).
+Streaming window size in packets (default: 8; capped at 64).
 .SH COMMANDS
 .TP 12
 ?, help
@@ -54,7 +54,7 @@ Show or set the transfer mode.
 Show or set the block size.
 .TP
 .RB w, " " windowsize " [newsize]"
-Show or set the window size.
+Show or set the window size (capped at 64).
 .TP
 .RB g, " " get " " [-f] " filename"
 Download

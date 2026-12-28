@@ -7,7 +7,9 @@ bootpd \- Minimal pure-Python BOOTP server
 .SH DESCRIPTION
 .B bootpd
 is a BOOTP server (RFC 951, RFC 1497 options) that hands clients an address
-and the boot filename for the TFTP server. It is typically used with
+and the boot filename for the TFTP server. Allocations are tracked per MAC
+address and reused while active; IPv4 options are validated at startup. It is
+typically used with
 .BR ptftpd "(1)."
 It uses Linux raw sockets and interface ioctls and runs on Linux only.
 .SH OPTIONS
