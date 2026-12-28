@@ -1,6 +1,7 @@
 """Unit tests for ptftplib.state (path jail, netascii, windowing, wrap)."""
 
 import io
+import tempfile
 import time
 
 import pytest
@@ -190,6 +191,52 @@ def test_netascii_crlf_split_across_packets_and_cr_nul():
         receiver.handle_data(index, chunk)
     assert receiver.done
     assert receiver.file.getvalue() == b"ab\ncd\ref\n"
+
+
+@pytest.mark.parametrize(
+    "wire",
+    [
+        b"",
+        b"\r",
+        b"\r\r",
+        b"\r\x00\n",
+        b"\r\r\n",
+        b"\r\r\x00",
+        b"\r\r\x00\n",
+        b"\r\r\n\x00",
+        b"\r\x00\r\n\r",
+        b"x\ry\r\n\r\x00\r\r\n\r\x00\nz\r",
+    ],
+)
+def test_netascii_streaming_decode_matches_all_split_boundaries(wire):
+    expected = proto.netascii_to_octet(wire)
+
+    # 1-byte chunks with trailing empty final chunk.
+    st = make_receiver(blksize=8, windowsize=1, mode="netascii")
+    out = bytearray()
+    for i in range(len(wire)):
+        out.extend(st._decode_netascii_piece(wire[i : i + 1], final=False))
+    out.extend(st._decode_netascii_piece(b"", final=True))
+    assert bytes(out) == expected
+    assert st._decode_pending == b""
+
+    # Every possible 2-way split boundary (including empty prefix/suffix).
+    for split in range(len(wire) + 1):
+        st = make_receiver(blksize=8, windowsize=1, mode="netascii")
+        first = st._decode_netascii_piece(wire[:split], final=False)
+        second = st._decode_netascii_piece(wire[split:], final=True)
+        assert first + second == expected
+        assert st._decode_pending == b""
+
+    # Every possible 3-way split boundary.
+    for s1 in range(len(wire) + 1):
+        for s2 in range(s1, len(wire) + 1):
+            st = make_receiver(blksize=8, windowsize=1, mode="netascii")
+            p1 = st._decode_netascii_piece(wire[:s1], final=False)
+            p2 = st._decode_netascii_piece(wire[s1:s2], final=False)
+            p3 = st._decode_netascii_piece(wire[s2:], final=True)
+            assert p1 + p2 + p3 == expected
+            assert st._decode_pending == b""
 
 
 def test_netascii_sender_encodes_across_block_boundaries():
@@ -419,3 +466,179 @@ def test_resolve_path_symlink_edges(tmp_path):
     for bad in ["", "\x00", "a\x00b"]:
         with pytest.raises(ValueError):
             state.resolve_path(str(root), bad)
+
+
+def test_send_readinto_partial_and_fallback():
+    source = b"0123456789abcdefgh"  # 18 bytes -> blocks of 8, 8, 2
+
+    class PartialReadInto:
+        def __init__(self, data, step=3):
+            self._data = data
+            self._pos = 0
+            self._step = step
+
+        def readinto(self, buf):
+            avail = len(self._data) - self._pos
+            if avail <= 0:
+                return 0
+            n = min(len(buf), self._step, avail)
+            buf[:n] = self._data[self._pos : self._pos + n]
+            self._pos += n
+            return n
+
+    class NoReadInto:
+        def __init__(self, data):
+            self._buf = io.BytesIO(data)
+
+        def read(self, n=-1):
+            return self._buf.read(n)
+
+    class NoneReadInto:
+        def __init__(self, data):
+            self._buf = io.BytesIO(data)
+
+        def readinto(self, _buf):
+            return None
+
+        def read(self, n=-1):
+            return self._buf.read(n)
+
+    class TypeErrorReadInto:
+        def __init__(self, data):
+            self._buf = io.BytesIO(data)
+
+        def readinto(self, _buf):
+            raise TypeError("unsupported buffer")
+
+        def read(self, n=-1):
+            return self._buf.read(n)
+
+    for factory in (PartialReadInto, NoReadInto, NoneReadInto, TypeErrorReadInto):
+        st = state.TFTPState(("127.0.0.1", 1), proto.OP_RRQ, "", "src", "octet")
+        st.file = factory(source)
+        st.owns_file = False
+        st.opts[proto.TFTP_OPTION_BLKSIZE] = 8
+        st.opts[proto.TFTP_OPTION_WINDOWSIZE] = 4
+        st.packetnum = 0
+        st.last_acked = 0
+        st.state = state.STATE_SEND
+
+        packets = st.start_sending()
+        chunks = [TFTPHelper.parseDATA(bytes(p[2:])) for p in packets]
+        assert chunks == [(1, b"01234567"), (2, b"89abcdef"), (3, b"gh")]
+        assert st._final_block == 3
+
+
+def test_handle_data_memoryview_reused_buffer_is_safe():
+    reused = bytearray(64)
+    chunks = [b"AAAAAAAA", b"BBBBBBBB", b"CCCC"]
+
+    # Standard BytesIO (zero-copy direct write).
+    receiver = make_receiver(blksize=8, windowsize=1, mode="octet")
+    with memoryview(reused) as full_mv:
+        for idx, chunk in enumerate(chunks, start=1):
+            reused[: len(chunk)] = chunk
+            sub = full_mv[: len(chunk)]
+            try:
+                receiver.handle_data(idx, sub)
+            finally:
+                sub.release()
+            # Overwrite immediately after handle_data returns.
+            reused[:] = b"\x00" * len(reused)
+            assert receiver.data is None
+    assert receiver.done
+    assert receiver.file.getvalue() == b"".join(chunks)
+
+    # Custom file-like object that stashes the argument to write() without copying.
+    class StashingWriter:
+        def __init__(self):
+            self.parts = []
+
+        def write(self, chunk):
+            self.parts.append(chunk)
+            return len(chunk)
+
+    writer = StashingWriter()
+    receiver2 = make_receiver(blksize=8, windowsize=1, mode="octet")
+    receiver2.file = writer
+    with memoryview(reused) as full_mv:
+        for idx, chunk in enumerate(chunks, start=1):
+            reused[: len(chunk)] = chunk
+            sub = full_mv[: len(chunk)]
+            try:
+                receiver2.handle_data(idx, sub)
+            finally:
+                sub.release()
+            reused[:] = b"\xff" * len(reused)
+            assert receiver2.data is None
+    assert receiver2.done
+    assert b"".join(writer.parts) == b"".join(chunks)
+
+    # Custom wrapper holding a real BytesIO on .file must NOT be trusted for
+    # raw memoryview writes: it must receive independent bytes copies.
+    class CustomWrapperWithDotFile:
+        def __init__(self):
+            self.file = io.BytesIO()
+            self.parts = []
+
+        def write(self, chunk):
+            assert isinstance(chunk, bytes)
+            self.parts.append(chunk)
+            return self.file.write(chunk)
+
+    wrapped = CustomWrapperWithDotFile()
+    assert state._can_write_memoryview(wrapped) is False
+    with tempfile.NamedTemporaryFile(mode="w+b") as real_tmp:
+        assert state._can_write_memoryview(real_tmp) is True
+
+    receiver3 = make_receiver(blksize=8, windowsize=1, mode="octet")
+    receiver3.file = wrapped
+    with memoryview(reused) as full_mv:
+        for idx, chunk in enumerate(chunks, start=1):
+            reused[: len(chunk)] = chunk
+            sub = full_mv[: len(chunk)]
+            try:
+                receiver3.handle_data(idx, sub)
+            finally:
+                sub.release()
+            reused[:] = b"\xaa" * len(reused)
+            assert receiver3.data is None
+    assert receiver3.done
+    assert b"".join(wrapped.parts) == b"".join(chunks)
+    assert wrapped.file.getvalue() == b"".join(chunks)
+
+
+def test_send_readinto_exact_multiple_emits_empty_final_block():
+    source = b"01234567abcdefgh"  # exact 2 * blksize(8)
+
+    class ExactPartialReadInto:
+        def __init__(self, data, step=5):
+            self._data = data
+            self._pos = 0
+            self._step = step
+
+        def readinto(self, buf):
+            avail = len(self._data) - self._pos
+            if avail <= 0:
+                return 0
+            n = min(len(buf), self._step, avail)
+            buf[:n] = self._data[self._pos : self._pos + n]
+            self._pos += n
+            return n
+
+    for fileobj in (io.BytesIO(source), ExactPartialReadInto(source)):
+        st = state.TFTPState(("127.0.0.1", 1), proto.OP_RRQ, "", "src", "octet")
+        st.file = fileobj
+        st.owns_file = False
+        st.opts[proto.TFTP_OPTION_BLKSIZE] = 8
+        st.opts[proto.TFTP_OPTION_WINDOWSIZE] = 4
+        st.packetnum = 0
+        st.last_acked = 0
+        st.state = state.STATE_SEND
+
+        packets = st.start_sending()
+        assert len(packets) == 3
+        assert len(packets[2]) == 4
+        chunks = [TFTPHelper.parseDATA(bytes(p[2:])) for p in packets]
+        assert chunks == [(1, b"01234567"), (2, b"abcdefgh"), (3, b"")]
+        assert st._final_block == 3

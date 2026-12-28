@@ -43,8 +43,10 @@ library::
 
 import argparse
 import io
+import math
 import os
 import socket
+import struct
 import sys
 import tempfile
 import time
@@ -132,7 +134,7 @@ class TransferBytes(bytes):
 
     @property
     def data(self):
-        return bytes(self)
+        return self
 
     @property
     def filename(self):
@@ -172,6 +174,13 @@ class UDPMessageSocket:
 
     def __init__(self):
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        proto.configure_udp_socket_buffers(
+            self._sock,
+            proto.TFTP_CLIENT_SOCKET_BUF_SIZE,
+            proto.TFTP_CLIENT_SOCKET_BUF_FALLBACKS,
+        )
+        self._recv_buf = bytearray(_UDP_TRANSFER_SIZE)
+        self._recv_mv = memoryview(self._recv_buf)
         self.reset()
 
     @property
@@ -194,10 +203,18 @@ class UDPMessageSocket:
         self._raddr = None
 
     def close(self):
+        if self._recv_mv is not None:
+            self._recv_mv.release()
+            self._recv_mv = None
         try:
             self._sock.close()
         except OSError:
             pass
+
+    def recvfrom_view(self):
+        nbytes, addr = self._sock.recvfrom_into(self._recv_buf)
+        self._raddr, self._rport = addr[0], addr[1]
+        return self._recv_mv[:nbytes], addr
 
     def recvfrom(self):
         data, addr = self._sock.recvfrom(_UDP_TRANSFER_SIZE)
@@ -225,7 +242,7 @@ class TFTPClient:
         notification_callbacks=None,
         timeout=None,
         retries=5,
-        dally_timeout=None,
+        dally_timeout=0.0,
         verbose=False,
     ):
         """
@@ -234,8 +251,9 @@ class TFTPClient:
         Args:
             peer (tuple): a (host, port) tuple describing the server to connect
                 to.
-            opts (dict): a dictionary of TFTP option values to use,
-                or None to use the defaults.
+            opts (dict): a dictionary of TFTP option overrides merged on top
+                of the default options (``blksize`` and ``windowsize``), or
+                None to use the defaults.
             mode (string): the transfer mode to use by default, must be one of
                 TFTP_MODES (defaults to octet).
             rfc1350 (bool): strictly disable TFTP extensions.
@@ -245,9 +263,9 @@ class TFTPClient:
             retries (int): number of retransmission attempts.
             dally_timeout (float): how long to stay up after a completed
                 download to re-ACK a retransmitted final DATA block.  Defaults
-                to twice the (negotiated) retransmit timeout; set to 0 to
-                return immediately.  An explicit override is kept unchanged
-                by OACK timeout negotiation.
+                to 0 (disabled, return immediately); set to a positive number
+                of seconds for lossy links.  Not inflated by OACK timeout
+                negotiation.
             verbose (bool): print progress messages (used by the CLI).
         """
 
@@ -263,14 +281,7 @@ class TFTPClient:
         self.timeout = float(
             timeout if timeout is not None else state.STATE_RETRANSMIT_TIMEOUT
         )
-        self._dally_timeout_override = (
-            None if dally_timeout is None else float(dally_timeout)
-        )
-        self.dally_timeout = (
-            self.timeout * 2.0
-            if self._dally_timeout_override is None
-            else self._dally_timeout_override
-        )
+        self.dally_timeout = 0.0 if dally_timeout is None else float(dally_timeout)
         self.retries = int(retries)
         self.sock = None
         self._peer_ip = None
@@ -286,15 +297,9 @@ class TFTPClient:
             self.opts = dict(_PTFTP_RFC1350_OPTS)
             self._log("Running in RFC1350 compliance mode.")
         else:
-            if not opts:
-                self.opts = dict(_PTFTP_DEFAULT_OPTS)
-            else:
-                self.opts = dict(opts)
-            # This one is mandatory
-            if proto.TFTP_OPTION_BLKSIZE not in self.opts:
-                self.opts[proto.TFTP_OPTION_BLKSIZE] = _PTFTP_DEFAULT_OPTS[
-                    proto.TFTP_OPTION_BLKSIZE
-                ]
+            self.opts = dict(_PTFTP_DEFAULT_OPTS)
+            if opts:
+                self.opts.update(opts)
 
     def _log(self, message):
         if self.verbose:
@@ -368,10 +373,10 @@ class TFTPClient:
     def _normalize_packets(response):
         if response is None:
             return []
-        if isinstance(response, (bytes, bytearray)):
-            return [bytes(response)]
+        if isinstance(response, (bytes, bytearray, memoryview)):
+            return [response]
         if isinstance(response, (list, tuple)):
-            return [bytes(p) for p in response if p]
+            return [p for p in response if p]
         return []
 
     def _send_packets(self, packets, peer):
@@ -411,6 +416,7 @@ class TFTPClient:
 
         stall_budget = self.timeout * max(1, self.retries + 1)
         deadline = time.monotonic() + stall_budget
+        recv_fn = getattr(self.sock, "recvfrom_view", self.sock.recvfrom)
 
         while not peer_state.done:
             if time.monotonic() >= deadline:
@@ -418,7 +424,7 @@ class TFTPClient:
                 peer_state.state = state.STATE_ERROR
                 break
             try:
-                request, addr = self.sock.recvfrom()
+                request, addr = recv_fn()
             except TimeoutError:
                 if self._retries_used >= self.retries or time.monotonic() >= deadline:
                     self._set_error("Connection timed out.")
@@ -441,25 +447,30 @@ class TFTPClient:
                 peer_state.state = state.STATE_ERROR
                 break
 
-            # Validate the source TID: initial responses may come from a
-            # server-chosen port, subsequent packets must match it exactly.
-            if addr[0] != peer_ip or (
-                peer_state.tid is not None and addr[1] != peer_state.tid
-            ):
-                try:
-                    self.sock.send(
-                        proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID), addr
-                    )
-                except OSError:
-                    pass
-                continue
+            try:
+                # Validate the source TID: initial responses may come from a
+                # server-chosen port, subsequent packets must match it exactly.
+                if addr[0] != peer_ip or (
+                    peer_state.tid is not None and addr[1] != peer_state.tid
+                ):
+                    try:
+                        self.sock.send(
+                            proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID), addr
+                        )
+                    except OSError:
+                        pass
+                    continue
 
-            if peer_state.tid is None:
-                peer_state.tid = addr[1]
-                self._log(f"Communicating with {self.peer[0]}:{peer_state.tid}.")
+                if peer_state.tid is None:
+                    peer_state.tid = addr[1]
+                    self._log(f"Communicating with {self.peer[0]}:{peer_state.tid}.")
 
-            progress_before = peer_state.progress_seq
-            response = self._process_packet(peer_state, request)
+                progress_before = peer_state.progress_seq
+                response = self._process_packet(peer_state, request)
+            finally:
+                if isinstance(request, memoryview):
+                    request.release()
+
             if peer_state.progress_seq != progress_before:
                 # Only real in-window progress resets retries and the stall
                 # deadline; duplicate or future packets must not keep the
@@ -495,6 +506,7 @@ class TFTPClient:
         if dally_timeout <= 0 or peer_state.tid is None or self.sock is None:
             return
         deadline = time.monotonic() + dally_timeout
+        recv_fn = getattr(self.sock, "recvfrom_view", self.sock.recvfrom)
         try:
             while True:
                 remaining = deadline - time.monotonic()
@@ -502,28 +514,36 @@ class TFTPClient:
                     break
                 self.sock.settimeout(remaining)
                 try:
-                    request, addr = self.sock.recvfrom()
+                    request, addr = recv_fn()
                 except (TimeoutError, OSError):
                     break
-                if addr[0] != peer_ip or addr[1] != peer_state.tid:
-                    try:
-                        self.sock.send(
-                            proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID),
-                            addr,
-                        )
-                    except OSError:
-                        pass
-                    continue
                 try:
-                    opcode = proto.TFTPHelper.get_opcode(request)
+                    if addr[0] != peer_ip or addr[1] != peer_state.tid:
+                        try:
+                            self.sock.send(
+                                proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID),
+                                addr,
+                            )
+                        except OSError:
+                            pass
+                        continue
+                    if len(request) < proto.TFTP_OPCODE_LEN:
+                        continue
+                    opcode = struct.unpack_from("!H", request, 0)[0]
                     if opcode == proto.OP_ERROR:
                         break
-                    if opcode != proto.OP_DATA:
+                    if opcode != proto.OP_DATA or len(request) < 4:
                         continue
-                    num, data = proto.TFTPHelper.parseDATA(request[2:])
-                except SyntaxError:
-                    continue
-                packets = peer_state.handle_data(num, data)
+                    num = struct.unpack_from("!H", request, 2)[0]
+                    payload = request[4:]
+                    try:
+                        packets = peer_state.handle_data(num, payload)
+                    finally:
+                        if isinstance(payload, memoryview):
+                            payload.release()
+                finally:
+                    if isinstance(request, memoryview):
+                        request.release()
                 if packets:
                     try:
                         self._send_packets(packets, (peer_ip, peer_state.tid))
@@ -534,14 +554,61 @@ class TFTPClient:
                 self.sock.settimeout(self.timeout)
 
     def _process_packet(self, peer_state, request):
-        try:
-            opcode = proto.TFTPHelper.get_opcode(request)
-        except SyntaxError:
+        n = len(request)
+        if n == 0:
+            self._set_error("Invalid TFTP packet.", proto.ERROR_ILLEGAL_OP)
+            return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
+        if n < proto.TFTP_OPCODE_LEN:
             return None
 
+        opcode = struct.unpack_from("!H", request, 0)[0]
         if not opcode:
             self._set_error("Invalid TFTP packet.", proto.ERROR_ILLEGAL_OP)
             return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
+
+        if opcode == proto.OP_DATA:
+            if n < 4:
+                return None
+            num = struct.unpack_from("!H", request, 2)[0]
+            payload = request[4:]
+            if proto._LOG_PROTO:
+                proto.l.debug(
+                    "  <  %s: #%d (%d bytes)",
+                    proto.TFTP_OPS[proto.OP_DATA],
+                    num,
+                    len(payload),
+                )
+            try:
+                return self._handle_data(peer_state, num, payload)
+            except Exception as exc:  # noqa: BLE001 - protocol errors must not crash
+                l.exception("Error processing TFTP packet")
+                self._set_error(str(exc))
+                peer_state.state = state.STATE_ERROR
+                return None
+            finally:
+                if isinstance(payload, memoryview):
+                    payload.release()
+
+        if opcode == proto.OP_ACK:
+            if n != 4:
+                return None
+            num = struct.unpack_from("!H", request, 2)[0]
+            if proto._LOG_PROTO:
+                if num > 0:
+                    proto.l.debug("  <   %s: #%d", proto.TFTP_OPS[proto.OP_ACK], num)
+                elif num == 0:
+                    proto.l.debug(
+                        "  <   %s: Transfer acknowledged.",
+                        proto.TFTP_OPS[proto.OP_ACK],
+                    )
+            try:
+                return self._handle_ack(peer_state, num)
+            except Exception as exc:  # noqa: BLE001 - protocol errors must not crash
+                l.exception("Error processing TFTP packet")
+                self._set_error(str(exc))
+                peer_state.state = state.STATE_ERROR
+                return None
+
         if opcode not in proto.TFTP_OPS:
             self._set_error(
                 f"Unknown or unsupported operation {opcode}!", proto.ERROR_ILLEGAL_OP
@@ -557,8 +624,13 @@ class TFTPClient:
                 )
             ]
 
+        if isinstance(request, memoryview):
+            with request[2:] as body_mv:
+                body = body_mv.tobytes()
+        else:
+            body = request[2:]
         try:
-            return handler(opcode, request[2:])
+            return handler(opcode, body)
         except SyntaxError:
             return None
         except Exception as exc:  # noqa: BLE001 - protocol errors must not crash
@@ -686,8 +758,6 @@ class TFTPClient:
         if proto.TFTP_OPTION_TIMEOUT in parsed:
             try:
                 self.timeout = max(0.01, float(parsed[proto.TFTP_OPTION_TIMEOUT]))
-                if self._dally_timeout_override is None:
-                    self.dally_timeout = self.timeout * 2.0
                 if self.sock is not None:
                     self.sock.settimeout(self.timeout)
             except (TypeError, ValueError, OSError):
@@ -714,8 +784,9 @@ class TFTPClient:
             num = proto.TFTPHelper.parseACK(request)
         except SyntaxError:
             return None
+        return self._handle_ack(self.PTFTP_STATE, num)
 
-        peer_state = self.PTFTP_STATE
+    def _handle_ack(self, peer_state, num):
         if not peer_state:
             return proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID)
 
@@ -746,8 +817,9 @@ class TFTPClient:
             num, data = proto.TFTPHelper.parseDATA(request)
         except SyntaxError:
             return None
+        return self._handle_data(self.PTFTP_STATE, num, data)
 
-        peer_state = self.PTFTP_STATE
+    def _handle_data(self, peer_state, num, data):
         if not peer_state:
             return proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID)
 
@@ -1058,14 +1130,18 @@ class TFTPClient:
         """
         remote = str(remote_filename)
         buf = io.BytesIO()
-        result = self._download_to_file(remote, buf)
-        data = buf.getvalue()
-        result.data = data
+        try:
+            result = self._download_to_file(remote, buf)
+            with buf.getbuffer() as view:
+                tb = TransferBytes(view, result)
+        finally:
+            buf.close()
+        result.data = tb
         if not result.success and raise_on_error:
             raise TFTPTransferError(
                 result.error or "Transfer failed.", result.error_code
             )
-        return TransferBytes(data, result)
+        return tb
 
     def put_from_memory(self, data, filename=None, remote=None, raise_on_error=False):
         """Upload bytes, bytearray, memoryview or a file-like object.
@@ -1093,8 +1169,10 @@ class TFTPClient:
             if hasattr(data, "read"):
                 result = self.put_file(fileobj=data, remote_filename=str(filename))
             else:
-                buf = io.BytesIO(bytes(data))
-                result = self.put_file(fileobj=buf, remote_filename=str(filename))
+                if not isinstance(data, (bytes, bytearray, memoryview)):
+                    data = bytes(data)
+                with io.BytesIO(data) as buf:
+                    result = self.put_file(fileobj=buf, remote_filename=str(filename))
 
         if not result.success and raise_on_error:
             raise TFTPTransferError(
@@ -1282,8 +1360,16 @@ def usage():
         f"                         Must be between {proto.TFTP_WINDOWSIZE_MIN} and "
         f"{proto.TFTP_WINDOWSIZE_MAX}"
     )
+    print(
+        "  -t    --timeout <s>    Per-packet retransmit timeout in seconds "
+        f"(default: {state.STATE_RETRANSMIT_TIMEOUT:g})"
+    )
+    print(
+        f"                         Integer values {proto.TFTP_TIMEOUT_MIN}-"
+        f"{proto.TFTP_TIMEOUT_MAX} also negotiate RFC2349 timeout unless -r is set"
+    )
     print("        --dally-timeout <s>  Post-download re-ACK wait in seconds")
-    print("                         (default: twice negotiated timeout; 0 disables)")
+    print("                         (default: 0, disabled; enable for lossy links)")
     print()
     print("To disable the use of TFTP extensions:")
     print(
@@ -1341,13 +1427,26 @@ def build_arg_parser():
         help=f"Set streaming window size (default: {proto.TFTP_LAN_WINDOW_SIZE})",
     )
     parser.add_argument(
+        "-t",
+        "--timeout",
+        type=float,
+        default=None,
+        metavar="<seconds>",
+        help=(
+            "Per-packet retransmit timeout in seconds "
+            f"(default: {state.STATE_RETRANSMIT_TIMEOUT:g}; integer values "
+            f"{proto.TFTP_TIMEOUT_MIN}-{proto.TFTP_TIMEOUT_MAX} also negotiate "
+            "RFC2349 timeout unless -r is set)"
+        ),
+    )
+    parser.add_argument(
         "--dally-timeout",
         type=float,
         default=None,
         metavar="<seconds>",
         help=(
             "Seconds to stay up after a download to re-ACK a retransmitted "
-            "final DATA block (default: twice negotiated timeout; 0 disables)"
+            "final DATA block (default: 0, disabled; enable for lossy links)"
         ),
     )
     parser.add_argument(
@@ -1388,7 +1487,19 @@ def main(argv=None):
             )
             return 2
         exts[proto.TFTP_OPTION_WINDOWSIZE] = options.windowsize
-    if options.dally_timeout is not None and not options.dally_timeout >= 0:
+    if options.timeout is not None:
+        if not (math.isfinite(options.timeout) and options.timeout > 0):
+            print("Timeout must be greater than 0")
+            return 2
+        if (
+            not options.rfc1350
+            and options.timeout.is_integer()
+            and proto.TFTP_TIMEOUT_MIN <= int(options.timeout) <= proto.TFTP_TIMEOUT_MAX
+        ):
+            exts[proto.TFTP_OPTION_TIMEOUT] = int(options.timeout)
+    if options.dally_timeout is not None and not (
+        math.isfinite(options.dally_timeout) and options.dally_timeout >= 0
+    ):
         print("Dally timeout must be 0 or greater")
         return 2
 
@@ -1397,6 +1508,7 @@ def main(argv=None):
         exts,
         options.mode,
         options.rfc1350,
+        timeout=options.timeout,
         dally_timeout=options.dally_timeout,
         verbose=True,
     )

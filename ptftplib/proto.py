@@ -28,6 +28,7 @@ number wraparound is always performed as required by RFC1350.
 """
 
 import re
+import socket
 import struct
 
 from . import notify
@@ -61,7 +62,7 @@ TFTP_LAN_PACKET_SIZE = 1400
 TFTP_DEFAULT_WINDOW_SIZE = 1
 
 # Enhanced window size for LAN networks
-TFTP_LAN_WINDOW_SIZE = 8
+TFTP_LAN_WINDOW_SIZE = 16
 
 # Maximum packet number (2^16). Block numbers wrap around from 65535 back
 # to TFTP_PACKETNUM_RESET (0) as required by RFC1350, including in strict
@@ -155,6 +156,59 @@ TFTP_WINDOWSIZE_MAX = 65535
 # in-flight packets and duplicate/future ACK classification.
 TFTP_WINDOWSIZE_CAP = 64
 
+# Maximum total in-flight bytes in a single negotiated window on the server.
+# Keeps blksize <= 8192 at up to 64 blocks while preventing large block sizes
+# (such as 65464) from bursting multi-megabyte windows.
+TFTP_WINDOW_BYTES_CAP = 512 * 1024
+
+# Target UDP socket buffer sizes and fallback steps for client and server.
+TFTP_CLIENT_SOCKET_BUF_SIZE = 1024 * 1024
+TFTP_CLIENT_SOCKET_BUF_FALLBACKS = (1024 * 1024, 512 * 1024, 256 * 1024)
+TFTP_SERVER_SOCKET_BUF_SIZE = 4 * 1024 * 1024
+TFTP_SERVER_SOCKET_BUF_FALLBACKS = (
+    4 * 1024 * 1024,
+    2 * 1024 * 1024,
+    1024 * 1024,
+    512 * 1024,
+)
+
+
+def configure_udp_socket_buffers(sock, target_bytes, fallbacks=None):
+    """Attempt to raise SO_RCVBUF and SO_SNDBUF on a UDP socket.
+
+    Inspects the current OS buffer size for each direction and never shrinks
+    below it.  Steps down through ``target_bytes`` and ``fallbacks`` on
+    OSError and ignores failures when the OS refuses all larger sizes.
+    """
+    candidates = [int(target_bytes)]
+    if fallbacks:
+        for size in fallbacks:
+            size = int(size)
+            if size not in candidates:
+                candidates.append(size)
+
+    applied = {}
+    for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            current = sock.getsockopt(socket.SOL_SOCKET, opt)
+        except OSError:
+            current = 0
+        final_size = current
+        for size in candidates:
+            if size <= current:
+                continue
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, opt, size)
+                try:
+                    final_size = sock.getsockopt(socket.SOL_SOCKET, opt)
+                except OSError:
+                    final_size = size
+                break
+            except OSError:
+                continue
+        applied[opt] = final_size
+    return applied
+
 
 def octet_to_netascii(data):
     """Convert octet data to netascii (complete buffer)."""
@@ -163,24 +217,11 @@ def octet_to_netascii(data):
 
 def netascii_to_octet(data):
     """Convert netascii data to octet (complete buffer)."""
-    out = bytearray()
-    i = 0
-    length = len(data)
-    while i < length:
-        byte = data[i]
-        if byte == 0x0D and i + 1 < length:
-            nxt = data[i + 1]
-            if nxt == 0x0A:
-                out.append(0x0A)
-                i += 2
-                continue
-            if nxt == 0x00:
-                out.append(0x0D)
-                i += 2
-                continue
-        out.append(byte)
-        i += 1
-    return bytes(out)
+    if not isinstance(data, bytes):
+        data = bytes(data)
+    # Order matters: decode CRLF before CR NUL so CR NUL LF becomes CR LF,
+    # not LF.
+    return data.replace(b"\r\n", b"\n").replace(b"\r\x00", b"\r")
 
 
 class TFTPHelper:

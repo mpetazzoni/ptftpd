@@ -67,9 +67,11 @@ TFTP server
     $ sudo ptftpd -p 69 eth0 /var/lib/tftp
 
 The interface may be a name, IPv4 address or resolvable hostname; ``*``/``any``
-binds all interfaces. The port defaults to 69; ``-v``/``-D`` increase logging
-and ``-r`` enables strict RFC 1350 mode. The root directory is a jail and
-requests escaping it are refused.
+binds all interfaces. The port defaults to 69; ``--timeout`` sets the
+per-packet retransmit timeout, ``--stale-timeout`` sets the idle expiry for
+abandoned transfers, ``-v``/``-D`` increase logging and ``-r`` enables strict
+RFC 1350 mode. The root directory is a jail and requests escaping it are
+refused.
 
 TFTP client
 -----------
@@ -81,12 +83,14 @@ TFTP client
     tftp> put local.bin
     tftp> quit
 
-Defaults are octet mode, 1400-byte blocks, window size 8 (capped at 64) and
-port 69. Use ``-m``, ``-b``, ``-w``, ``-p`` and ``-r`` to change them, or the
-interactive ``mode``, ``blksize`` and ``windowsize`` commands. Use ``get -f``
-to overwrite a local file. After a completed download the client waits briefly
-(default: twice the negotiated timeout) to re-ACK a retransmitted final DATA
-block; use ``--dally-timeout SECONDS`` to override this (0 disables it).
+Defaults are octet mode, 1400-byte blocks, window size 16 (capped at 64),
+1-second retransmit timeout and port 69. Use ``-m``, ``-b``, ``-w``, ``-t``,
+``-p`` and ``-r`` to change them, or the interactive ``mode``, ``blksize`` and
+``windowsize`` commands. Passing an integer ``-t`` in 1–255 also negotiates
+the RFC 2349 ``timeout`` option unless ``-r`` is set. Use ``get -f``
+to overwrite a local file. Post-download dally (staying up to re-ACK a
+retransmitted final DATA block) defaults to 0 (immediate return); use
+``--dally-timeout SECONDS`` to enable it on lossy links.
 
 DHCP and BOOTP
 --------------

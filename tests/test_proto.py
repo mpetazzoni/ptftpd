@@ -1,5 +1,6 @@
 """Unit tests for ptftplib.proto packet encoding, parsing and options."""
 
+import socket
 import struct
 
 import pytest
@@ -161,6 +162,30 @@ def test_netascii_helpers_and_regexes():
     assert proto.NETASCII_TO_OCTET.sub(b"\n", b"a\r\nb") == b"a\nb"
 
 
+@pytest.mark.parametrize(
+    "wire,expected",
+    [
+        (b"", b""),
+        (b"\r", b"\r"),
+        (b"\r\r", b"\r\r"),
+        (b"\r\n", b"\n"),
+        (b"\r\x00", b"\r"),
+        (b"\r\x00\n", b"\r\n"),
+        (b"\r\r\n", b"\r\n"),
+        (b"\r\r\x00", b"\r\r"),
+        (b"\r\r\x00\n", b"\r\r\n"),
+        (b"\r\r\n\x00", b"\r\n\x00"),
+        (b"\r\x00\x00", b"\r\x00"),
+        (b"\r\x00\r\n", b"\r\n"),
+        (b"a\rb\r\nc\r\x00d\r", b"a\rb\nc\rd\r"),
+    ],
+)
+def test_netascii_to_octet_tricky_sequences(wire, expected):
+    assert proto.netascii_to_octet(wire) == expected
+    assert proto.netascii_to_octet(bytearray(wire)) == expected
+    assert proto.netascii_to_octet(memoryview(wire)) == expected
+
+
 def test_create_request_and_errors():
     with pytest.raises(ValueError):
         TFTPHelper.createRRQ("x", "bogus", {})
@@ -168,3 +193,67 @@ def test_create_request_and_errors():
         TFTPHelper.createRRQ("", "octet", {})
     assert TFTPHelper.get_data_size(512) == 516
     assert TFTPHelper.get_data_size(8) == 12
+    assert proto.TFTP_LAN_WINDOW_SIZE == 16
+
+
+def test_configure_udp_socket_buffers_fallback_and_no_shrink():
+    class FakeSock:
+        def __init__(self, initial, max_allowed):
+            self.bufs = {socket.SO_RCVBUF: initial, socket.SO_SNDBUF: initial}
+            self.max_allowed = max_allowed
+            self.calls = []
+
+        def getsockopt(self, level, opt):
+            assert level == socket.SOL_SOCKET
+            return self.bufs[opt]
+
+        def setsockopt(self, level, opt, value):
+            assert level == socket.SOL_SOCKET
+            self.calls.append((opt, value))
+            if value > self.max_allowed:
+                raise OSError("ENOBUFS")
+            self.bufs[opt] = value
+
+    # Steps down through fallbacks until OS accepts one.
+    sock = FakeSock(initial=65536, max_allowed=512 * 1024)
+    applied = proto.configure_udp_socket_buffers(
+        sock,
+        4 * 1024 * 1024,
+        (4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024),
+    )
+    assert applied[socket.SO_RCVBUF] == 512 * 1024
+    assert applied[socket.SO_SNDBUF] == 512 * 1024
+    assert (socket.SO_RCVBUF, 4 * 1024 * 1024) in sock.calls
+    assert (socket.SO_RCVBUF, 512 * 1024) in sock.calls
+
+    # Never shrinks below an already-larger OS default.
+    large = FakeSock(initial=8 * 1024 * 1024, max_allowed=8 * 1024 * 1024)
+    applied = proto.configure_udp_socket_buffers(
+        large, 1024 * 1024, (1024 * 1024, 512 * 1024)
+    )
+    assert applied[socket.SO_RCVBUF] == 8 * 1024 * 1024
+    assert applied[socket.SO_SNDBUF] == 8 * 1024 * 1024
+    assert large.calls == []
+
+    # Ignores when OS refuses every larger size.
+    refused = FakeSock(initial=65536, max_allowed=65536)
+    applied = proto.configure_udp_socket_buffers(
+        refused, 1024 * 1024, (512 * 1024, 256 * 1024)
+    )
+    assert applied[socket.SO_RCVBUF] == 65536
+    assert applied[socket.SO_SNDBUF] == 65536
+
+    # Real UDP socket succeeds cleanly without raising.
+    real = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        before_rcv = real.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        before_snd = real.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+        applied = proto.configure_udp_socket_buffers(
+            real,
+            proto.TFTP_CLIENT_SOCKET_BUF_SIZE,
+            proto.TFTP_CLIENT_SOCKET_BUF_FALLBACKS,
+        )
+        assert applied[socket.SO_RCVBUF] >= before_rcv
+        assert applied[socket.SO_SNDBUF] >= before_snd
+    finally:
+        real.close()

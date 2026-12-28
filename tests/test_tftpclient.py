@@ -452,7 +452,9 @@ def test_client_ignores_packets_from_wrong_tid():
 
 def test_client_dally_timeout_default_and_override():
     default = TFTPClient(("127.0.0.1", 69), timeout=0.25)
-    assert default.dally_timeout == pytest.approx(0.5)
+    assert default.dally_timeout == 0.0
+    explicit_none = TFTPClient(("127.0.0.1", 69), timeout=0.25, dally_timeout=None)
+    assert explicit_none.dally_timeout == 0.0
     overridden = TFTPClient(("127.0.0.1", 69), timeout=0.25, dally_timeout=0.05)
     assert overridden.dally_timeout == pytest.approx(0.05)
 
@@ -590,6 +592,7 @@ def test_client_cli_legacy_get_put_and_argparse(server, tmp_path, monkeypatch, c
         "--mode",
         "--blksize",
         "--windowsize",
+        "--timeout",
         "--dally-timeout",
         "--rfc1350",
     ):
@@ -608,6 +611,8 @@ def test_client_cli_legacy_get_put_and_argparse(server, tmp_path, monkeypatch, c
             "512",
             "-w",
             "4",
+            "-t",
+            "2.5",
             "-r",
         ]
     )
@@ -616,10 +621,16 @@ def test_client_cli_legacy_get_put_and_argparse(server, tmp_path, monkeypatch, c
     assert opts.mode == "netascii"
     assert opts.blksize == 512
     assert opts.windowsize == 4
+    assert opts.timeout == pytest.approx(2.5)
     assert opts.dally_timeout is None
     assert opts.rfc1350 is True
     assert parser.parse_args(["--dally-timeout", "0.5"]).dally_timeout == 0.5
     assert tftpclient.main(["--dally-timeout", "-1"]) == 2
+    assert tftpclient.main(["--dally-timeout", "nan"]) == 2
+    assert tftpclient.main(["--timeout", "0"]) == 2
+    assert tftpclient.main(["-t", "-1"]) == 2
+    assert tftpclient.main(["-t", "nan"]) == 2
+    assert tftpclient.main(["-t", "inf"]) == 2
     assert tftpclient.main(["-b", "1"]) == 2
     assert tftpclient.main(["-w", "70000"]) == 2
     assert tftpclient.main(["-p", "notanumber"]) == 2
@@ -677,7 +688,7 @@ def test_client_rejects_unrequested_oack_timeout_without_waiting():
         data = client.get_to_memory("x")
         elapsed = time.monotonic() - started
         assert client.timeout == pytest.approx(0.5)
-        assert client.dally_timeout == pytest.approx(1.0)
+        assert client.dally_timeout == 0.0
         assert proto.TFTP_OPTION_TIMEOUT not in client.negotiated_opts
         assert proto.TFTP_OPTION_TIMEOUT not in client.PTFTP_STATE.opts
     assert not data.success
@@ -692,7 +703,7 @@ def test_client_rejects_unrequested_oack_timeout_without_waiting():
 @pytest.mark.parametrize(
     "oack_opts,client_kwargs",
     [
-        ({proto.TFTP_OPTION_WINDOWSIZE: "4"}, {"opts": {proto.TFTP_OPTION_BLKSIZE: 8}}),
+        ({proto.TFTP_OPTION_TIMEOUT: "4"}, {"opts": {proto.TFTP_OPTION_BLKSIZE: 8}}),
         ({proto.TFTP_OPTION_BLKSIZE: "8"}, {"rfc1350": True}),
         ({proto.TFTP_OPTION_TSIZE: "5"}, {"rfc1350": True}),
         ({proto.TFTP_OPTION_TIMEOUT: "5"}, {"rfc1350": True}),
@@ -721,8 +732,8 @@ def test_client_rejects_unrequested_oack_options(oack_opts, client_kwargs):
 @pytest.mark.parametrize(
     "server_timeout,expected_timeout,dally_override,expected_dally",
     [
-        (5, 2.0, None, 4.0),
-        (1, 1.0, None, 2.0),
+        (5, 2.0, None, 0.0),
+        (1, 1.0, None, 0.0),
         (5, 2.0, 0.25, 0.25),
     ],
 )
@@ -747,7 +758,6 @@ def test_client_clamps_requested_oack_timeout_and_keeps_dally_bounded(
         assert TFTPHelper.parseACK(fake.response[2:]) == 0
         assert client.timeout == pytest.approx(expected_timeout)
         assert client.dally_timeout == pytest.approx(expected_dally)
-        assert client.dally_timeout <= 4.0
         assert client.negotiated_opts[proto.TFTP_OPTION_TIMEOUT] == expected_timeout
     # The fake server intentionally aborts after accepting the OACK.
     assert not data.success
@@ -774,17 +784,19 @@ def test_client_accepts_requested_oack_option_for_normal_transfer():
     assert TFTPHelper.parseACK(fake.final_response[2:]) == 1
 
 
-def test_client_prompt_returns_without_dally_when_disabled(server):
+def test_client_prompt_returns_without_dally_by_default(server):
     srv, root = server
     payload = b"tiny"
     (root / "tiny.bin").write_bytes(payload)
-    with TFTPClient(("127.0.0.1", srv.port), timeout=0.2, dally_timeout=0) as client:
+    # Default dally_timeout is 0, so a 1.0s retransmit timeout does not add a
+    # 2s post-download stall and result.elapsed reflects the transfer itself.
+    with TFTPClient(("127.0.0.1", srv.port), timeout=1.0) as client:
         started = time.monotonic()
         data = client.get_to_memory("tiny.bin")
         elapsed = time.monotonic() - started
     assert data == payload and data.success
-    # The default dally would wait twice the 0.2s timeout (0.4s) here.
-    assert elapsed < 0.2
+    assert elapsed < 0.3
+    assert data.result.elapsed < 0.3
 
 
 def test_cli_passes_dally_timeout(monkeypatch):
@@ -803,3 +815,166 @@ def test_cli_passes_dally_timeout(monkeypatch):
     captured.clear()
     assert tftpclient.main(["--dally-timeout", "0"]) == 0
     assert captured["dally_timeout"] == 0
+
+
+def test_client_partial_opts_merge_over_defaults_on_wire():
+    with (
+        FakeOACKServer(
+            {
+                proto.TFTP_OPTION_BLKSIZE: "4096",
+                proto.TFTP_OPTION_WINDOWSIZE: str(proto.TFTP_LAN_WINDOW_SIZE),
+            },
+            send_data=TFTPHelper.createDATA(1, b"ok"),
+        ) as fake,
+        TFTPClient(
+            ("127.0.0.1", fake.port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 4096},
+            timeout=0.5,
+            dally_timeout=0,
+        ) as client,
+    ):
+        data = client.get_to_memory("file.bin")
+    assert data == b"ok" and data.success
+    assert fake.request is not None
+    filename, mode, opts = TFTPHelper.parseRRQ(fake.request[2:])
+    assert filename == "file.bin" and mode == "octet"
+    assert opts[proto.TFTP_OPTION_BLKSIZE] == "4096"
+    assert opts[proto.TFTP_OPTION_WINDOWSIZE] == str(proto.TFTP_LAN_WINDOW_SIZE)
+    assert opts[proto.TFTP_OPTION_TSIZE] == "0"
+
+    # Explicit windowsize=1 overrides the default windowsize.
+    with (
+        FakeOACKServer(
+            {
+                proto.TFTP_OPTION_BLKSIZE: "4096",
+                proto.TFTP_OPTION_WINDOWSIZE: "1",
+            },
+            send_data=TFTPHelper.createDATA(1, b"ok"),
+        ) as fake,
+        TFTPClient(
+            ("127.0.0.1", fake.port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 4096, proto.TFTP_OPTION_WINDOWSIZE: 1},
+            timeout=0.5,
+            dally_timeout=0,
+        ) as client,
+    ):
+        data = client.get_to_memory("file.bin")
+    assert data == b"ok" and data.success
+    _, _, opts = TFTPHelper.parseRRQ(fake.request[2:])
+    assert opts[proto.TFTP_OPTION_BLKSIZE] == "4096"
+    assert opts[proto.TFTP_OPTION_WINDOWSIZE] == "1"
+
+
+def test_cli_blksize_alone_negotiates_default_windowsize_on_wire(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    commands = iter(["get sample.bin", "quit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(commands))
+
+    with FakeOACKServer(
+        {
+            proto.TFTP_OPTION_BLKSIZE: "4096",
+            proto.TFTP_OPTION_WINDOWSIZE: str(proto.TFTP_LAN_WINDOW_SIZE),
+        },
+        send_data=TFTPHelper.createDATA(1, b"hello"),
+    ) as fake:
+        rc = tftpclient.main(
+            [
+                "-h",
+                "127.0.0.1",
+                "-p",
+                str(fake.port),
+                "-b",
+                "4096",
+                "--dally-timeout",
+                "0",
+            ]
+        )
+    assert rc == 0
+    assert (tmp_path / "sample.bin").read_bytes() == b"hello"
+    assert fake.request is not None
+    filename, mode, opts = TFTPHelper.parseRRQ(fake.request[2:])
+    assert filename == "sample.bin" and mode == "octet"
+    assert opts[proto.TFTP_OPTION_BLKSIZE] == "4096"
+    assert opts[proto.TFTP_OPTION_WINDOWSIZE] == str(proto.TFTP_LAN_WINDOW_SIZE)
+
+
+def test_cli_timeout_flag_behavior(monkeypatch):
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, peer, opts, mode, rfc1350, **kwargs):
+            captured["opts"] = dict(opts)
+            captured["rfc1350"] = rfc1350
+            captured.update(kwargs)
+
+        def serve_forever(self):
+            pass
+
+    monkeypatch.setattr(tftpclient, "TFTPClient", FakeClient)
+
+    # Integer 1..255 sets both socket timeout and RFC 2349 timeout option.
+    assert tftpclient.main(["-t", "5"]) == 0
+    assert captured["timeout"] == pytest.approx(5.0)
+    assert captured["opts"][proto.TFTP_OPTION_TIMEOUT] == 5
+
+    # Fractional or out-of-RFC-2349-range sets socket timeout locally only.
+    captured.clear()
+    assert tftpclient.main(["--timeout", "0.5"]) == 0
+    assert captured["timeout"] == pytest.approx(0.5)
+    assert proto.TFTP_OPTION_TIMEOUT not in captured["opts"]
+
+    captured.clear()
+    assert tftpclient.main(["--timeout", "300"]) == 0
+    assert captured["timeout"] == pytest.approx(300.0)
+    assert proto.TFTP_OPTION_TIMEOUT not in captured["opts"]
+
+    # Strict RFC 1350 mode sets socket timeout without RFC 2349 option.
+    captured.clear()
+    assert tftpclient.main(["-r", "-t", "5"]) == 0
+    assert captured["timeout"] == pytest.approx(5.0)
+    assert captured["rfc1350"] is True
+    assert proto.TFTP_OPTION_TIMEOUT not in captured["opts"]
+
+
+def test_memory_api_zero_extra_copies_and_buffer_types(server):
+    srv, root = server
+    payload = bytes(range(256)) * 12  # 3072 bytes
+    (root / "mem.bin").write_bytes(payload)
+
+    with TFTPClient(
+        ("127.0.0.1", srv.port),
+        {proto.TFTP_OPTION_BLKSIZE: 64, proto.TFTP_OPTION_WINDOWSIZE: 4},
+        timeout=0.5,
+    ) as client:
+        tb = client.get_to_memory("mem.bin")
+        assert tb == payload
+        assert isinstance(tb, TransferBytes)
+        assert isinstance(tb, bytes)
+        assert tb.result.data is tb
+        assert tb.data is tb
+
+        # put_from_memory accepts bytearray and sliced memoryview directly.
+        ba = bytearray(payload)
+        res_ba = client.put_from_memory(ba, "from-ba.bin")
+        assert res_ba.success
+        assert (root / "from-ba.bin").read_bytes() == payload
+
+        with memoryview(payload)[100:2500] as mv:
+            res_mv = client.put_from_memory(mv, "from-mv.bin")
+        assert res_mv.success
+        assert (root / "from-mv.bin").read_bytes() == payload[100:2500]
+
+        # Custom file-like collector storing chunks without copying is safe
+        # despite client receive-buffer reuse.
+        class Collector:
+            def __init__(self):
+                self.parts = []
+
+            def write(self, chunk):
+                self.parts.append(chunk)
+                return len(chunk)
+
+        collector = Collector()
+        res_col = client.get_file("mem.bin", fileobj=collector)
+        assert res_col.success
+        assert b"".join(collector.parts) == payload

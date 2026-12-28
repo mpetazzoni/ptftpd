@@ -17,11 +17,34 @@
 # along with pTFTPd.  If not, see <http://www.gnu.org/licenses/>.
 
 import errno
+import io
 import os
 import re
+import struct
+import tempfile
 import time
 
 from . import proto
+
+_SAFE_MV_WRITE_TYPES = (
+    io.BufferedWriter,
+    io.BufferedRandom,
+    io.FileIO,
+    io.BytesIO,
+)
+_TEMP_FILE_WRAPPER = getattr(tempfile, "_TemporaryFileWrapper", None)
+
+
+def _can_write_memoryview(fileobj):
+    """Return True when fileobj.write() is guaranteed to consume a memoryview
+    immediately without retaining a reference to the underlying buffer."""
+    if type(fileobj) in _SAFE_MV_WRITE_TYPES:
+        return True
+    if _TEMP_FILE_WRAPPER is not None and type(fileobj) is _TEMP_FILE_WRAPPER:
+        inner = getattr(fileobj, "file", None)
+        return inner is not None and type(inner) in _SAFE_MV_WRITE_TYPES
+    return False
+
 
 STATE_SEND = 1
 STATE_SEND_OACK = 2
@@ -389,6 +412,77 @@ class TFTPState:
             return data
         return bytes(out)
 
+    def _build_next_data_packet(self, blocknum, blksize):
+        """Build the next DATA packet for ``blocknum``.
+
+        Returns ``(packet, payload_len)`` using a single buffer via
+        ``readinto()`` in octet mode when supported by ``self.file``.
+        """
+        if self.mode == "netascii":
+            data = self._read_next_block(blksize)
+            return proto.TFTPHelper.createDATA(blocknum, data), len(data)
+
+        readinto = getattr(self.file, "readinto", None)
+        if readinto is not None:
+            buf = bytearray(4 + blksize)
+            struct.pack_into("!HH", buf, 0, proto.OP_DATA, blocknum)
+            total = 0
+            fallback = False
+            with memoryview(buf) as root_mv:
+                mv = root_mv[4:]
+                try:
+                    while total < blksize:
+                        sub = mv if total == 0 else mv[total:]
+                        try:
+                            n = readinto(sub)
+                        except (
+                            TypeError,
+                            io.UnsupportedOperation,
+                            NotImplementedError,
+                        ):
+                            fallback = True
+                            break
+                        finally:
+                            if sub is not mv:
+                                sub.release()
+                        if n is None:
+                            fallback = True
+                            break
+                        if n == 0:
+                            break
+                        total += n
+                finally:
+                    mv.release()
+            if not fallback:
+                if total < blksize:
+                    del buf[4 + total :]
+                if proto._LOG_PROTO:
+                    proto.l.debug(
+                        "  >  %s: #%d (%d bytes)",
+                        proto.TFTP_OPS[proto.OP_DATA],
+                        blocknum,
+                        total,
+                    )
+                return buf, total
+            if total > 0:
+                rem = self.file.read(blksize - total)
+                if rem:
+                    buf[4 + total : 4 + total + len(rem)] = rem
+                    total += len(rem)
+                if total < blksize:
+                    del buf[4 + total :]
+                if proto._LOG_PROTO:
+                    proto.l.debug(
+                        "  >  %s: #%d (%d bytes)",
+                        proto.TFTP_OPS[proto.OP_DATA],
+                        blocknum,
+                        total,
+                    )
+                return buf, total
+
+        data = self.file.read(blksize)
+        return proto.TFTPHelper.createDATA(blocknum, data), len(data)
+
     def _fill_window(self):
         blksize = int(
             self.opts.get(proto.TFTP_OPTION_BLKSIZE, proto.TFTP_DEFAULT_PACKET_SIZE)
@@ -413,20 +507,19 @@ class TFTPState:
             return self._error_packets(proto.ERROR_UNDEF)
 
         while len(self._sent) < windowsize and self._final_block is None:
+            blocknum = self._next_block
             try:
-                data = self._read_next_block(blksize)
+                packet, data_len = self._build_next_data_packet(blocknum, blksize)
             except OSError:
                 return self._error_packets(proto.ERROR_UNDEF)
 
-            blocknum = self._next_block
-            packet = proto.TFTPHelper.createDATA(blocknum, data)
             self._sent.append((blocknum, packet))
             self._last_sent_block = blocknum
             self.packetnum = blocknum
             self.total_packets += 1
             self._next_block = (blocknum + 1) & proto.TFTP_PACKETNUM_MASK
 
-            if len(data) < blksize:
+            if data_len < blksize:
                 self._final_block = blocknum
                 self.state = STATE_SEND_LAST
                 self.close_file()
@@ -528,37 +621,18 @@ class TFTPState:
     # ------------------------------------------------------------------
 
     def _decode_netascii_piece(self, data, final=False):
-        buf = self._decode_pending + data
-        self._decode_pending = b""
-        out = bytearray()
-        i = 0
-        n = len(buf)
-        while i < n:
-            byte = buf[i]
-            if byte == 0x0D:
-                if i + 1 < n:
-                    nxt = buf[i + 1]
-                    if nxt == 0x0A:
-                        out.append(0x0A)
-                        i += 2
-                        continue
-                    if nxt == 0x00:
-                        out.append(0x0D)
-                        i += 2
-                        continue
-                    out.append(0x0D)
-                    i += 1
-                    continue
-                if final:
-                    out.append(0x0D)
-                    i += 1
-                    continue
-                self._decode_pending = b"\r"
-                i += 1
-                break
-            out.append(byte)
-            i += 1
-        return bytes(out)
+        if not isinstance(data, bytes):
+            data = bytes(data)
+        if self._decode_pending:
+            buf = self._decode_pending + data
+            self._decode_pending = b""
+        else:
+            buf = data
+        if not final and buf.endswith(b"\r"):
+            self._decode_pending = b"\r"
+            buf = buf[:-1]
+        # Order matters: decode CRLF before CR NUL so CR NUL LF becomes CR LF.
+        return buf.replace(b"\r\n", b"\n").replace(b"\r\x00", b"\r")
 
     def handle_data(self, num, data):
         """Handle a DATA packet received by the receiving side.
@@ -591,10 +665,17 @@ class TFTPState:
         diff = (num - expected) & proto.TFTP_PACKETNUM_MASK
 
         if diff == 0:
-            self.data = data
+            # Never store a memoryview pointing into a reused receive buffer.
+            self.data = None if isinstance(data, memoryview) else data
             final = len(data) < blksize
             if self.mode == "netascii":
                 write_data = self._decode_netascii_piece(data, final=final)
+            elif (
+                isinstance(data, memoryview)
+                and self.file is not None
+                and not _can_write_memoryview(self.file)
+            ):
+                write_data = data.tobytes()
             else:
                 write_data = data
 
