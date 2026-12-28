@@ -1,6 +1,7 @@
 """Unit tests for ptftplib.state (path jail, netascii, windowing, wrap)."""
 
 import io
+import time
 
 import pytest
 
@@ -238,20 +239,21 @@ def test_duplicate_ack_does_not_refresh_timers_or_retries():
     sender = make_sender(b"A" * 40, blksize=8, windowsize=4)
     sender.start_sending()
     sender.ping()
-    sender.last_activity = 12.5
+    stale = time.monotonic() - 10.0
+    sender.last_activity = stale
     sender.retransmit_count = 4
     progress = sender.progress_seq
 
     dup = sender.ack_received(0)
     assert [TFTPHelper.parseDATA(p[2:])[0] for p in dup] == [1, 2, 3, 4]
-    assert sender.last_activity == 12.5
+    assert sender.last_activity == stale
     assert sender.retransmit_count == 4
     assert sender.progress_seq == progress
 
     # In-window progress refreshes activity and resets the retry counter.
     out = sender.ack_received(2)
     assert [TFTPHelper.parseDATA(p[2:])[0] for p in out] == [5, 6]
-    assert sender.last_activity > 12.5
+    assert sender.last_activity > stale
     assert sender.retransmit_count == 0
     assert sender.progress_seq == progress + 1
 
@@ -260,27 +262,28 @@ def test_duplicate_and_future_data_do_not_refresh_timers():
     receiver = make_receiver(blksize=4, windowsize=1)
     ack = receiver.handle_data(1, b"abcd")
     assert TFTPHelper.parseACK(ack[0][2:]) == 1
-    receiver.last_activity = 33.0
+    stale = time.monotonic() - 10.0
+    receiver.last_activity = stale
     receiver.retransmit_count = 3
     progress = receiver.progress_seq
 
     # Duplicate already-acknowledged block re-ACKs but must not refresh.
     dup = receiver.handle_data(1, b"abcd")
     assert TFTPHelper.parseACK(dup[0][2:]) == 1
-    assert receiver.last_activity == 33.0
+    assert receiver.last_activity == stale
     assert receiver.retransmit_count == 3
     assert receiver.progress_seq == progress
 
     # Future/out-of-order block is ignored and must not refresh.
     assert receiver.handle_data(3, b"ghij") == []
-    assert receiver.last_activity == 33.0
+    assert receiver.last_activity == stale
     assert receiver.retransmit_count == 3
     assert receiver.progress_seq == progress
 
     # In-window progress updates activity and resets the retry counter.
     ack = receiver.handle_data(2, b"ef")
     assert TFTPHelper.parseACK(ack[0][2:]) == 2
-    assert receiver.last_activity > 33.0
+    assert receiver.last_activity > stale
     assert receiver.retransmit_count == 0
     assert receiver.progress_seq == progress + 1
 
