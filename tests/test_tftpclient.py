@@ -692,7 +692,7 @@ def test_client_rejects_unrequested_oack_timeout_without_waiting():
 @pytest.mark.parametrize(
     "oack_opts,client_kwargs",
     [
-        ({proto.TFTP_OPTION_WINDOWSIZE: "4"}, {"opts": {proto.TFTP_OPTION_BLKSIZE: 8}}),
+        ({proto.TFTP_OPTION_TIMEOUT: "4"}, {"opts": {proto.TFTP_OPTION_BLKSIZE: 8}}),
         ({proto.TFTP_OPTION_BLKSIZE: "8"}, {"rfc1350": True}),
         ({proto.TFTP_OPTION_TSIZE: "5"}, {"rfc1350": True}),
         ({proto.TFTP_OPTION_TIMEOUT: "5"}, {"rfc1350": True}),
@@ -803,3 +803,84 @@ def test_cli_passes_dally_timeout(monkeypatch):
     captured.clear()
     assert tftpclient.main(["--dally-timeout", "0"]) == 0
     assert captured["dally_timeout"] == 0
+
+
+def test_client_partial_opts_merge_over_defaults_on_wire():
+    with (
+        FakeOACKServer(
+            {
+                proto.TFTP_OPTION_BLKSIZE: "4096",
+                proto.TFTP_OPTION_WINDOWSIZE: str(proto.TFTP_LAN_WINDOW_SIZE),
+            },
+            send_data=TFTPHelper.createDATA(1, b"ok"),
+        ) as fake,
+        TFTPClient(
+            ("127.0.0.1", fake.port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 4096},
+            timeout=0.5,
+            dally_timeout=0,
+        ) as client,
+    ):
+        data = client.get_to_memory("file.bin")
+    assert data == b"ok" and data.success
+    assert fake.request is not None
+    filename, mode, opts = TFTPHelper.parseRRQ(fake.request[2:])
+    assert filename == "file.bin" and mode == "octet"
+    assert opts[proto.TFTP_OPTION_BLKSIZE] == "4096"
+    assert opts[proto.TFTP_OPTION_WINDOWSIZE] == str(proto.TFTP_LAN_WINDOW_SIZE)
+    assert opts[proto.TFTP_OPTION_TSIZE] == "0"
+
+    # Explicit windowsize=1 overrides the default windowsize.
+    with (
+        FakeOACKServer(
+            {
+                proto.TFTP_OPTION_BLKSIZE: "4096",
+                proto.TFTP_OPTION_WINDOWSIZE: "1",
+            },
+            send_data=TFTPHelper.createDATA(1, b"ok"),
+        ) as fake,
+        TFTPClient(
+            ("127.0.0.1", fake.port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 4096, proto.TFTP_OPTION_WINDOWSIZE: 1},
+            timeout=0.5,
+            dally_timeout=0,
+        ) as client,
+    ):
+        data = client.get_to_memory("file.bin")
+    assert data == b"ok" and data.success
+    _, _, opts = TFTPHelper.parseRRQ(fake.request[2:])
+    assert opts[proto.TFTP_OPTION_BLKSIZE] == "4096"
+    assert opts[proto.TFTP_OPTION_WINDOWSIZE] == "1"
+
+
+def test_cli_blksize_alone_negotiates_default_windowsize_on_wire(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    commands = iter(["get sample.bin", "quit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(commands))
+
+    with FakeOACKServer(
+        {
+            proto.TFTP_OPTION_BLKSIZE: "4096",
+            proto.TFTP_OPTION_WINDOWSIZE: str(proto.TFTP_LAN_WINDOW_SIZE),
+        },
+        send_data=TFTPHelper.createDATA(1, b"hello"),
+    ) as fake:
+        rc = tftpclient.main(
+            [
+                "-h",
+                "127.0.0.1",
+                "-p",
+                str(fake.port),
+                "-b",
+                "4096",
+                "--dally-timeout",
+                "0",
+            ]
+        )
+    assert rc == 0
+    assert (tmp_path / "sample.bin").read_bytes() == b"hello"
+    assert fake.request is not None
+    filename, mode, opts = TFTPHelper.parseRRQ(fake.request[2:])
+    assert filename == "sample.bin" and mode == "octet"
+    assert opts[proto.TFTP_OPTION_BLKSIZE] == "4096"
+    assert opts[proto.TFTP_OPTION_WINDOWSIZE] == str(proto.TFTP_LAN_WINDOW_SIZE)

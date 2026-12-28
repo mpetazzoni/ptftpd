@@ -234,8 +234,9 @@ class TFTPClient:
         Args:
             peer (tuple): a (host, port) tuple describing the server to connect
                 to.
-            opts (dict): a dictionary of TFTP option values to use,
-                or None to use the defaults.
+            opts (dict): a dictionary of TFTP option overrides merged on top
+                of the default options (``blksize`` and ``windowsize``), or
+                None to use the defaults.
             mode (string): the transfer mode to use by default, must be one of
                 TFTP_MODES (defaults to octet).
             rfc1350 (bool): strictly disable TFTP extensions.
@@ -286,15 +287,9 @@ class TFTPClient:
             self.opts = dict(_PTFTP_RFC1350_OPTS)
             self._log("Running in RFC1350 compliance mode.")
         else:
-            if not opts:
-                self.opts = dict(_PTFTP_DEFAULT_OPTS)
-            else:
-                self.opts = dict(opts)
-            # This one is mandatory
-            if proto.TFTP_OPTION_BLKSIZE not in self.opts:
-                self.opts[proto.TFTP_OPTION_BLKSIZE] = _PTFTP_DEFAULT_OPTS[
-                    proto.TFTP_OPTION_BLKSIZE
-                ]
+            self.opts = dict(_PTFTP_DEFAULT_OPTS)
+            if opts:
+                self.opts.update(opts)
 
     def _log(self, message):
         if self.verbose:
