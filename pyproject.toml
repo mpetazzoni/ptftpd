@@ -53,6 +53,7 @@ packages = ["ptftplib"]
 include = [
   "/ptftplib",
   "/doc",
+  "/tests",
   "/README.rst",
   "/COPYING",
   "/CHANGELOG.rst",

@@ -17,6 +17,17 @@ Install from PyPI:
 This provides the ``ptftplib`` package and the ``ptftpd``, ``ptftp``,
 ``dhcpd``, ``bootpd`` and ``pxed`` commands.
 
+On Debian and Ubuntu systems with Python 3.11+ (tested on Debian 12 Bookworm,
+Debian 13 Trixie, Ubuntu 24.04 LTS Noble and Ubuntu 26.04 LTS Resolute),
+pre-built ``.deb`` packages are attached to GitHub releases:
+
+.. code:: console
+
+    $ sudo apt install ./python3-ptftplib_<version>-1_all.deb ./ptftpd_<version>-1_all.deb
+
+``python3-ptftplib`` installs the Python library and ``ptftpd`` installs the
+command-line tools and manual pages.
+
 From a checkout:
 
 .. code:: console

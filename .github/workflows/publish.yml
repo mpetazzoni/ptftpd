@@ -48,3 +48,43 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           attestations: true
+
+  debian:
+    name: Build and attach .deb packages
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.release.tag_name }}
+      - name: Check Debian changelog version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 -c '
+          import os, re
+          from pathlib import Path
+          from ptftplib.version import version
+          tag = os.environ["RELEASE_TAG"]
+          assert tag == f"ptftpd-{version}", f"Release tag {tag!r} != ptftpd-{version}"
+          first = Path("debian/changelog").read_text(encoding="utf-8").splitlines()[0]
+          match = re.match(r"^ptftpd \(([^-]+)-[^)]+\) ", first)
+          assert match, f"Cannot parse debian/changelog header: {first!r}"
+          assert match.group(1) == version, (
+              f"debian/changelog upstream version {match.group(1)!r} != ptftplib version {version!r}"
+          )
+          '
+      - name: Build and smoke-test .deb packages
+        run: bash scripts/build-debs.sh "${RUNNER_TEMP}/debs"
+      - name: Attach .deb packages to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release upload "${RELEASE_TAG}" \
+            "${RUNNER_TEMP}"/debs/ptftpd_*_all.deb \
+            "${RUNNER_TEMP}"/debs/python3-ptftplib_*_all.deb \
+            --clobber

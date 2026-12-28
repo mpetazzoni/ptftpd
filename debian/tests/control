@@ -1,0 +1,3 @@
+Tests: smoke
+Depends: ptftpd, python3-ptftplib
+Restrictions: allow-stderr
