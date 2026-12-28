@@ -192,6 +192,52 @@ def test_netascii_crlf_split_across_packets_and_cr_nul():
     assert receiver.file.getvalue() == b"ab\ncd\ref\n"
 
 
+@pytest.mark.parametrize(
+    "wire",
+    [
+        b"",
+        b"\r",
+        b"\r\r",
+        b"\r\x00\n",
+        b"\r\r\n",
+        b"\r\r\x00",
+        b"\r\r\x00\n",
+        b"\r\r\n\x00",
+        b"\r\x00\r\n\r",
+        b"x\ry\r\n\r\x00\r\r\n\r\x00\nz\r",
+    ],
+)
+def test_netascii_streaming_decode_matches_all_split_boundaries(wire):
+    expected = proto.netascii_to_octet(wire)
+
+    # 1-byte chunks with trailing empty final chunk.
+    st = make_receiver(blksize=8, windowsize=1, mode="netascii")
+    out = bytearray()
+    for i in range(len(wire)):
+        out.extend(st._decode_netascii_piece(wire[i : i + 1], final=False))
+    out.extend(st._decode_netascii_piece(b"", final=True))
+    assert bytes(out) == expected
+    assert st._decode_pending == b""
+
+    # Every possible 2-way split boundary (including empty prefix/suffix).
+    for split in range(len(wire) + 1):
+        st = make_receiver(blksize=8, windowsize=1, mode="netascii")
+        first = st._decode_netascii_piece(wire[:split], final=False)
+        second = st._decode_netascii_piece(wire[split:], final=True)
+        assert first + second == expected
+        assert st._decode_pending == b""
+
+    # Every possible 3-way split boundary.
+    for s1 in range(len(wire) + 1):
+        for s2 in range(s1, len(wire) + 1):
+            st = make_receiver(blksize=8, windowsize=1, mode="netascii")
+            p1 = st._decode_netascii_piece(wire[:s1], final=False)
+            p2 = st._decode_netascii_piece(wire[s1:s2], final=False)
+            p3 = st._decode_netascii_piece(wire[s2:], final=True)
+            assert p1 + p2 + p3 == expected
+            assert st._decode_pending == b""
+
+
 def test_netascii_sender_encodes_across_block_boundaries():
     original = b"line1\nline2\r\nend\r"
     sender = make_sender(original, blksize=3, mode="netascii")

@@ -162,6 +162,30 @@ def test_netascii_helpers_and_regexes():
     assert proto.NETASCII_TO_OCTET.sub(b"\n", b"a\r\nb") == b"a\nb"
 
 
+@pytest.mark.parametrize(
+    "wire,expected",
+    [
+        (b"", b""),
+        (b"\r", b"\r"),
+        (b"\r\r", b"\r\r"),
+        (b"\r\n", b"\n"),
+        (b"\r\x00", b"\r"),
+        (b"\r\x00\n", b"\r\n"),
+        (b"\r\r\n", b"\r\n"),
+        (b"\r\r\x00", b"\r\r"),
+        (b"\r\r\x00\n", b"\r\r\n"),
+        (b"\r\r\n\x00", b"\r\n\x00"),
+        (b"\r\x00\x00", b"\r\x00"),
+        (b"\r\x00\r\n", b"\r\n"),
+        (b"a\rb\r\nc\r\x00d\r", b"a\rb\nc\rd\r"),
+    ],
+)
+def test_netascii_to_octet_tricky_sequences(wire, expected):
+    assert proto.netascii_to_octet(wire) == expected
+    assert proto.netascii_to_octet(bytearray(wire)) == expected
+    assert proto.netascii_to_octet(memoryview(wire)) == expected
+
+
 def test_create_request_and_errors():
     with pytest.raises(ValueError):
         TFTPHelper.createRRQ("x", "bogus", {})

@@ -528,37 +528,18 @@ class TFTPState:
     # ------------------------------------------------------------------
 
     def _decode_netascii_piece(self, data, final=False):
-        buf = self._decode_pending + data
-        self._decode_pending = b""
-        out = bytearray()
-        i = 0
-        n = len(buf)
-        while i < n:
-            byte = buf[i]
-            if byte == 0x0D:
-                if i + 1 < n:
-                    nxt = buf[i + 1]
-                    if nxt == 0x0A:
-                        out.append(0x0A)
-                        i += 2
-                        continue
-                    if nxt == 0x00:
-                        out.append(0x0D)
-                        i += 2
-                        continue
-                    out.append(0x0D)
-                    i += 1
-                    continue
-                if final:
-                    out.append(0x0D)
-                    i += 1
-                    continue
-                self._decode_pending = b"\r"
-                i += 1
-                break
-            out.append(byte)
-            i += 1
-        return bytes(out)
+        if not isinstance(data, bytes):
+            data = bytes(data)
+        if self._decode_pending:
+            buf = self._decode_pending + data
+            self._decode_pending = b""
+        else:
+            buf = data
+        if not final and buf.endswith(b"\r"):
+            self._decode_pending = b"\r"
+            buf = buf[:-1]
+        # Order matters: decode CRLF before CR NUL so CR NUL LF becomes CR LF.
+        return buf.replace(b"\r\n", b"\n").replace(b"\r\x00", b"\r")
 
     def handle_data(self, num, data):
         """Handle a DATA packet received by the receiving side.

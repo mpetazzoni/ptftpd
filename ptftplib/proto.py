@@ -217,24 +217,11 @@ def octet_to_netascii(data):
 
 def netascii_to_octet(data):
     """Convert netascii data to octet (complete buffer)."""
-    out = bytearray()
-    i = 0
-    length = len(data)
-    while i < length:
-        byte = data[i]
-        if byte == 0x0D and i + 1 < length:
-            nxt = data[i + 1]
-            if nxt == 0x0A:
-                out.append(0x0A)
-                i += 2
-                continue
-            if nxt == 0x00:
-                out.append(0x0D)
-                i += 2
-                continue
-        out.append(byte)
-        i += 1
-    return bytes(out)
+    if not isinstance(data, bytes):
+        data = bytes(data)
+    # Order matters: decode CRLF before CR NUL so CR NUL LF becomes CR LF,
+    # not LF.
+    return data.replace(b"\r\n", b"\n").replace(b"\r\x00", b"\r")
 
 
 class TFTPHelper:
