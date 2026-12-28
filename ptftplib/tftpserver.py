@@ -75,6 +75,13 @@ class TFTPServerConfigurationError(Exception):
     """The configuration of the pTFTPd is incorrect."""
 
 
+def _binary_open_flags(flags):
+    """Add O_BINARY where defined so transfers stay byte-exact on Windows."""
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    return flags
+
+
 def _is_ipv4_address(value):
     try:
         socket.inet_pton(socket.AF_INET, value)
@@ -361,7 +368,7 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         return parent
 
     def _create_temp_upload(self, parent):
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags = _binary_open_flags(os.O_WRONLY | os.O_CREAT | os.O_EXCL)
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         if hasattr(os, "O_CLOEXEC"):
@@ -415,7 +422,7 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         path component (guards against a symlink swapped in after jail check)."""
         if os.path.realpath(filepath) != filepath:
             raise OSError(errno.ELOOP, "symlinked path is not allowed", filepath)
-        flags = os.O_RDONLY
+        flags = _binary_open_flags(os.O_RDONLY)
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         if hasattr(os, "O_CLOEXEC"):
@@ -751,7 +758,7 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
                     raise
                 peer_state.temp_filepath = temp_path
             else:
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                flags = _binary_open_flags(os.O_WRONLY | os.O_CREAT | os.O_EXCL)
                 if hasattr(os, "O_NOFOLLOW"):
                     flags |= os.O_NOFOLLOW
                 if hasattr(os, "O_CLOEXEC"):
@@ -889,9 +896,11 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
                 and dally.done
                 and time.monotonic() <= dally.dally_until
             ):
-                # Re-ACK a retransmitted final DATA after our final ACK was
-                # lost; the file transfer itself already completed.
-                dally.dally_until = time.monotonic() + self.server.dally_timeout
+                # Re-ACK only a retransmitted copy of the completed final
+                # DATA block, without extending the dally window.  The file
+                # transfer itself already completed.
+                if num != dally.packetnum:
+                    return proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID)
                 return self._respond(
                     dally, proto.TFTPHelper.createACK(dally.packetnum), touch=False
                 )

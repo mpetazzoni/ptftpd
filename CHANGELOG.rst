@@ -32,6 +32,8 @@ Changed
   wraparound behavior.
 - TFTP, BOOTP, DHCP and PXE servers ported to Python 3 (#11).
 - ``pxed`` accepts scope, known-client, TFTP-server and DNS options.
+- ``ptftp`` accepts ``--dally-timeout SECONDS`` (0 disables); the client
+  dally default is documented as twice the negotiated timeout.
 
 Fixed
 ^^^^^
@@ -51,6 +53,13 @@ Fixed
   stay stable per MAC; the daemons validate IPv4 options at startup and
   survive malformed packets.
 - Python 3 bytes/str handling, checksums and interface setup in DHCP/BOOTP.
+- TFTP client rejects unrequested OACK options and never lets a negotiated
+  timeout or dally exceed the client's requested values.
+- TFTP server file opens request binary mode on Windows.
+- TFTP server only re-ACKs the matching final DATA block while dallying and
+  does not extend the dally window.
+- DHCP/BOOTP garbage collection preserves unexpired manually seeded
+  allocations and prunes expired ones.
 
 Removed
 ^^^^^^^

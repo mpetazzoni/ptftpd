@@ -486,8 +486,9 @@ class DHCPServer:
         self._netmask_int = int(ipaddress.IPv4Address(self.netmask))
         self.scope = parse_scope(scope, self.ip, self.netmask)
 
-        # Leases are tracked by client MAC -> (ip, expiry timestamp). The
-        # ips_allocated mapping is kept in sync for backward compatibility.
+        # Leases are tracked by client MAC -> (ip, expiry timestamp).
+        # ips_allocated is kept in sync for backward compatibility; manually
+        # seeded unexpired entries are preserved until they expire.
         self.leases = {}
         self.ips_allocated = {}
         # MAC addresses seen making PXE requests, used by known-client mode.
@@ -705,9 +706,11 @@ class DHCPServer:
         for mac in expired:
             ip, _to = self.leases.pop(mac)
             l.info(f"Lease on {ip} expired")
-        self.ips_allocated.clear()
-        for ip, _expiry in self.leases.values():
-            self.ips_allocated[ip] = _expiry
+        for ip in list(self.ips_allocated):
+            if not self._allocation_active(self.ips_allocated[ip], now):
+                self.ips_allocated.pop(ip, None)
+        for ip, expiry in self.leases.values():
+            self.ips_allocated[ip] = expiry
 
         expired_clients = [
             mac

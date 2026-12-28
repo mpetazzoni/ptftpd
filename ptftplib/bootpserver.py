@@ -355,7 +355,8 @@ class BOOTPServer:
             else self.ip
         )
         # Allocations are tracked by client MAC -> (ip, expiry timestamp).
-        # The ips_allocated mapping is kept in sync for compatibility.
+        # ips_allocated is kept in sync for compatibility; manually seeded
+        # unexpired entries are preserved until they expire.
         self.leases = {}
         self.ips_allocated = {}
 
@@ -450,9 +451,11 @@ class BOOTPServer:
         for mac in expired:
             ip, _to = self.leases.pop(mac)
             l.info(f"Allocation on {ip} expired")
-        self.ips_allocated.clear()
-        for ip, _expiry in self.leases.values():
-            self.ips_allocated[ip] = _expiry
+        for ip in list(self.ips_allocated):
+            if not self._allocation_active(self.ips_allocated[ip], now):
+                self.ips_allocated.pop(ip, None)
+        for ip, expiry in self.leases.values():
+            self.ips_allocated[ip] = expiry
 
     def encode_bootp_reply(self, request_pkt, client_ip):
         # Basic BOOTP reply
