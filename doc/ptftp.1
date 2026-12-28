@@ -1,112 +1,68 @@
 .TH PTFTP 1 "2026 Dec 28"
 .SH NAME
-ptftp \- A simple, pure-Python TFTP client.
+ptftp \- Interactive pure-Python TFTP client
 .SH SYNOPSIS
-.br
 .B ptftp
 [options]
 .SH DESCRIPTION
 .B ptftp
-is a simple, command-line TFTP client written in Python 3. Like
-.BR ptftpd "(1),"
-it fully complies to the TFTP protocol defined in RFC1350, and supports TFTP
-extensions from RFC2347, RFC2348, RFC2349 and RFC7440 to the exception of the
-timeout option.
-.PP
-.B ptftp
-connects to the TFTP server via UDP on the specified port, defaulting to the
-normal TFTP port 69. The transfer mode, transfer block size and transfer
-window size can also be adjusted (see
-.B OPTIONS
-below for more details).
-.PP
-.B ptftp
-supports the packet number wraparound feature, allowing for the transfer of
-files of arbitrary size by resetting the packet number to 0 when it reaches the
-protocol maximum of 65535 = 2^16-1. This behavior can be disabled with the
-.B \-\-rfc1350
-option (strict RFC1350 compliance operation).
-.PP
-Once started,
-.B ptftp
-offers an interactive command line to the user where commands to get or push
-files can be issued. See the
-.B COMMANDS
-section below for a summary of the available commands and their usage.
+is an interactive TFTP client supporting RFC 1350, the option extension
+(RFC 2347), block size (RFC 2348), transfer size (RFC 2349, no timeout option)
+and window size (RFC 7440) options. Block numbers wrap at 65535 for large
+transfers; disable extensions and wraparound with
+.BR \-r .
+It connects to UDP port 69 by default and presents a
+.B tftp>
+prompt.
 .SH OPTIONS
-The options may be given in any order on the command line.
-.br
+Options may be given in any order.
 .TP 15
 \-?, \-\-help
-Display
-.B ptftp
-help, options and usage.
+Show help and usage.
 .TP
 \-r, \-\-rfc1350
-Force
-.B ptftp
-to run in strict RFC1350 mode.
-Disables all TFTP extensions and options support from RFC2347, RFC2348 and
-RFC2349, as well as the packet number wraparound feature.
+Strict RFC 1350 mode: no extensions or block wraparound.
 .TP
 .RB \-h " HOST", " " \-\-host= "HOST"
-Specify the TFTP server to connect to (defaults to localhost).
+Server host (default: localhost).
 .TP
 .RB \-p " PORT", " " \-\-port= "PORT"
-Specify the port to use when connecting to the TFTP server (defaults to 69).
+Server port (default: 69).
 .TP
 .RB \-m " MODE", " " \-\-mode= "MODE"
-Set the TFTP transfer mode (defaults to 'octet'). It must be one of 'netascii'
-or 'octet'.
+Transfer mode, netascii or octet (default: octet).
 .TP
 .RB \-b " BLKSIZE", " " \-\-blksize= "BLKSIZE"
-Set the transfer block size (defaults to 1400 bytes). Very low values have a
-dramatic effect on transfer performance as it forces TFTP packet fragmentation.
+Block size in bytes (default: 1400).
 .TP
 .RB \-w " WINDOWSIZE", " " \-\-windowsize= "WINDOWSIZE"
-Set the streaming window size in packets (defaults to 8). Values greater than
-1 enable the TFTP window size option from RFC7440.
+Streaming window size in packets (default: 8).
 .SH COMMANDS
-When started,
-.B ptftp
-will present a prompt to the user:
-.PP
-	tftp>
-.PP
-A few commands to operate the TFTP client are available:
-.PP
 .TP 12
 ?, help
-Display the in-program help.
+Show in-program help.
 .TP
 q, quit
-Quit the TFTP client.
+Quit.
 .TP
 .RB m, " " mode " [newmode]"
-Display or change the transfer mode to
-.BR newmode "."
+Show or set the transfer mode.
 .TP
 .RB b, " " blksize " [newsize]"
-Display or change the transfer block size to
-.BR newsize "."
+Show or set the block size.
 .TP
 .RB w, " " windowsize " [newsize]"
-Display or change the transfer window size to
-.BR newsize "."
+Show or set the window size.
 .TP
 .RB g, " " get " " [-f] " filename"
-Get
-.B filename
-from the server. Use "-f" to overwrite a potentially existing local file.
-The received data is written into a temporary file that is only moved
-to a local file where ptftp is executed if the transfer completed
-successfully, thus avoiding loosing the content of a previous file of
-the same name if the transfer fails or is interrupted.
+Download
+.IR filename .
+Use \-f to overwrite an existing local file. Downloads use a temporary file
+that is moved into place only on success.
 .TP
 .RB p, " " put " filename"
-Push
-.B filename
-to the server.
+Upload
+.IR filename .
 .SH SEE ALSO
 ptftpd(1)
 .SH AUTHORS

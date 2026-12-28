@@ -7,66 +7,45 @@ Changelog
 Added
 ^^^^^
 
-- A public Python library API for the TFTP server and client in ``ptftplib``,
-  including ``TFTPServer``, ``TFTPClient``, ``TransferResult`` and
-  ``TransferBytes``. The client can be used programmatically without the
-  interactive CLI (#15).
-- In-memory TFTP transfers with ``TFTPClient.get_to_memory`` and
-  ``put_from_memory``, and support for file-like objects. Caller-provided
-  file objects are not closed by the library (#7).
-- A dynamic file loader (``dynamic_file_handler``) for the TFTP server,
-  notification callbacks, configurable timeouts and retry limits, and an
-  ``allow_overwrite`` server option for accepting uploads over existing files
-  (#8).
-- A ``-s`` / ``--scope START-END`` DHCP address pool option for ``dhcpd`` and
-  ``pxed``, with subnet and range validation (#23, #24).
-- MAC-based DHCP leases with automatic expiry and stable address reuse, plus
-  ``--accept-known-clients`` to answer non-PXE DHCP requests from clients
-  previously seen making a PXE request (#25).
-- Host-level and Linux container integration test suites, independent TFTP and
-  DHCP wire helpers, and a container integration GitHub Actions workflow.
-- Automated CI for Python 3.11 through 3.15, pre-commit checks, Dependabot
-  configuration, and a PyPI trusted-publishing workflow with provenance
-  attestations.
+- Public ``ptftplib`` library API with ``TFTPServer``, ``TFTPClient``,
+  ``TransferResult`` and ``TransferBytes`` (#15).
+- In-memory and file-object transfers with ``get_to_memory``,
+  ``put_from_memory``, ``get_file`` and ``put_file``; caller-owned file objects
+  stay open (#7).
+- TFTP server dynamic file loader (``dynamic_file_handler``), notification
+  callbacks, timeout/retry configuration and ``allow_overwrite`` (#8).
+- DHCP scope (``-s``/``--scope START-END``) for ``dhcpd`` and ``pxed``
+  (#23, #24).
+- MAC-based DHCP leases with expiry and ``--accept-known-clients`` (#25).
+- Host and Linux container integration tests, CI for Python 3.11–3.15,
+  pre-commit, Dependabot and PyPI trusted-publishing workflow.
 
 Changed
 ^^^^^^^
 
-- Modern packaging with ``pyproject.toml`` and hatchling, a ``uv.lock`` lock
-  file and the version reported as 2.0.0.
-- The TFTP server and client were modernized as an iterative state machine
-  with RFC 7440 windowing, packet number wraparound and proper netascii
-  handling.
-- The TFTP, BOOTP, DHCP and PXE servers were ported to Python 3 (#11).
-- ``pxed`` now accepts the scope and known-client options and a TFTP server
-  override; ``dhcpd`` passes configured DNS servers through to clients.
-- Documentation, manual pages, README and release guide updated for the
-  current command-line interface and library API.
+- Packaging moved to ``pyproject.toml`` and hatchling with ``uv.lock``;
+  version is 2.0.0.
+- TFTP server/client rewritten as an iterative state machine with RFC 7440
+  windowing, block wraparound and netascii support.
+- TFTP, BOOTP, DHCP and PXE servers ported to Python 3 (#11).
+- ``pxed`` accepts scope, known-client, TFTP-server and DNS options.
 
 Fixed
 ^^^^^
 
-- Fixed ``RecursionError`` when serving large files by replacing recursive
-  response sending with an iterative transfer loop (#27).
-- Fixed medium and large transfers failing with oversized UDP datagrams by
-  capping the negotiated block size to the system UDP datagram limit (#28).
-- Fixed UDP datagram size detection on Linux and other systems where the BSD
-  ``sysctl`` key is unavailable, falling back to the IPv4 maximum payload
+- Large-file ``RecursionError`` in the TFTP server (#27).
+- Oversized UDP datagrams on medium/large transfers (#28).
+- UDP datagram size lookup on Linux and missing BSD sysctl; safe fallback
   (#19, #32).
-- Fixed TFTP protocol sequencing on duplicate ACKs so the unacknowledged
-  window is retransmitted instead of advancing the transfer (#30).
-- Fixed Windows-style backslash path handling and drive-letter paths in the
-  TFTP path resolver; paths are normalized and kept inside the TFTP root
+- TFTP retransmission on duplicate ACKs instead of advancing (#30).
+- Windows-style paths and drive letters normalized safely inside the root
   (#29).
-- Fixed Python 3 bytes/str handling, option parsing and interface/checksum
-  handling in the DHCP and BOOTP servers.
-- Fixed DHCP to honor requested addresses only when usable and within the
-  configured scope, and to track leases reliably per client MAC address.
-- Fixed repeated WRQ uploads from clients such as Cisco IOS by supporting
-  overwrite mode in the server library (#8).
+- Python 3 bytes/str handling, checksums and interface setup in DHCP/BOOTP.
+- DHCP scopes validate ranges and leases stay stable per MAC; repeated WRQ
+  uploads work with overwrite mode.
 
 Removed
 ^^^^^^^
 
 - Python 2 compatibility and support for Python versions older than 3.11.
-- ``setup.py``, ``setup.cfg`` and the obsolete Debian packaging files.
+- ``setup.py``, ``setup.cfg`` and obsolete Debian packaging files.

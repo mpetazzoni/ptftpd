@@ -1,68 +1,39 @@
 .TH PTFTPD 1 "2026 Dec 28"
 .SH NAME
-ptftpd \- A full-featured, pure-Python TFTP server.
+ptftpd \- Full-featured pure-Python TFTP server
 .SH SYNOPSIS
-.br
 .B ptftpd
 [options] <iface> <TFTP root>
 .SH DESCRIPTION
 .B ptftpd
-is a TFTP server entirely written in Python 3. It is fully compliant
-with the TFTP (Trivial File Transfer Protocol) as defined in RFC1350. It also
-supports TFTP extensions defined in RFC2347, RFC2348, RFC2349 and RFC7440, to
-the exception of the timeout option only.
+serves a TFTP root directory on UDP port 69 by default. It supports RFC 1350
+and the option extension (RFC 2347), block size (RFC 2348), transfer size
+(RFC 2349, no timeout option) and window size (RFC 7440) options, including
+16-bit block number wraparound for large files. The root is a jail: paths
+outside it are refused.
 .PP
-.B ptftpd
-serves the given TFTP root directory to clients connecting to its listening
-port on the given network interface (the port defaults to the standard TFTP
-port UDP 69). The interface may be a network interface name, an IPv4 address,
-a resolvable hostname, or
+The interface may be a network interface name, IPv4 address, resolvable
+hostname, or
 .B *
 or
 .B any
-to bind all interfaces. It supports reads (RRQ) and writes (WRQ) in both
-netascii and octet mode and obviously complies to whatever directory and file
-permissions in the given TFTP root.
-.PP
-.B ptftpd
-is able to serve files of arbitrary size using the packet number wraparound
-feature (reset of the DATA packet number when it reaches the protocol maximum
-of 65535 = 2^16-1), but the client must support it. This behavior can be
-disabled by the
-.B \-\-rfc1350
-option (strict RFC1350 compliance operation).
-.PP
-.B ptftpd
-also treats the TFTP root as a jail, and will make sure no operation is
-attempted to access files outside the TFTP root directory.
+to bind all interfaces. Options may surround the two positional arguments.
 .SH OPTIONS
-Options may be given in any order around the positional arguments: the
-network interface and the TFTP server's root directory.
-.br
 .TP 15
 \-h, \-\-help
-Display
-.B ptftpd
-help, options and usage.
+Show help and usage.
 .TP
 \-r, \-\-rfc1350
-Force
-.B ptftpd
-to run in strict RFC1350 mode.
-Disables all TFTP extensions and options support from RFC2347, RFC2348 and
-RFC2349, as well as the packet number wraparound feature (reset of the DATA
-packet number to 0 when it reaches the maximum packet number 65536).
+Strict RFC 1350 mode: no extensions or block wraparound.
 .TP
 .RB \-p " PORT", " " \-\-port= "PORT"
-Set the port
-.B ptftpd
-listens for TFTP requests on (defaults to UDP 69).
+Listening UDP port (default: 69).
 .TP
 \-v, \-\-verbose
-Be verbose. Output information messages.
+Output information messages.
 .TP
 \-D, \-\-debug
-Be even more verbose. Output debugging information.
+Output debugging information.
 .SH SEE ALSO
 ptftp(1)
 .SH AUTHORS
