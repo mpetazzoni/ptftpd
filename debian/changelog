@@ -1,3 +1,18 @@
+ptftpd (2.1.0-1) unstable; urgency=medium
+
+  * New upstream release 2.1.0:
+    - replace TFTP server UDPServer with a non-blocking selectors event loop,
+      outbound send queue, and timer-scheduled maintenance
+    - raise default LAN windowsize to 16, disable client post-download dally
+      by default, and merge partial client options over defaults
+    - add --timeout on ptftp and --timeout/--stale-timeout on ptftpd with safe
+      stale_timeout scaling
+    - configure UDP SO_RCVBUF/SO_SNDBUF buffers, cap server window byte budget
+      at 512 KiB, vectorize netascii decoding, and reduce transfer buffer
+      copies
+
+ -- Maxime Petazzoni <maxime.petazzoni@bulix.org>  Mon, 28 Dec 2026 17:12:00 -0500
+
 ptftpd (2.0.0-1) unstable; urgency=medium
 
   * New upstream release 2.0.0: rewritten TFTP server/client state machine,
