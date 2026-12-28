@@ -1,3 +1,2 @@
-# coding=utf-8
-name = 'ptftpd'
-version = '1.3'
+name = "ptftpd"
+version = "2.0.0"
