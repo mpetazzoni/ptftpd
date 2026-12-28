@@ -465,3 +465,110 @@ def test_resolve_path_symlink_edges(tmp_path):
     for bad in ["", "\x00", "a\x00b"]:
         with pytest.raises(ValueError):
             state.resolve_path(str(root), bad)
+
+
+def test_send_readinto_partial_and_fallback():
+    source = b"0123456789abcdefgh"  # 18 bytes -> blocks of 8, 8, 2
+
+    class PartialReadInto:
+        def __init__(self, data, step=3):
+            self._data = data
+            self._pos = 0
+            self._step = step
+
+        def readinto(self, buf):
+            avail = len(self._data) - self._pos
+            if avail <= 0:
+                return 0
+            n = min(len(buf), self._step, avail)
+            buf[:n] = self._data[self._pos : self._pos + n]
+            self._pos += n
+            return n
+
+    class NoReadInto:
+        def __init__(self, data):
+            self._buf = io.BytesIO(data)
+
+        def read(self, n=-1):
+            return self._buf.read(n)
+
+    class NoneReadInto:
+        def __init__(self, data):
+            self._buf = io.BytesIO(data)
+
+        def readinto(self, _buf):
+            return None
+
+        def read(self, n=-1):
+            return self._buf.read(n)
+
+    class TypeErrorReadInto:
+        def __init__(self, data):
+            self._buf = io.BytesIO(data)
+
+        def readinto(self, _buf):
+            raise TypeError("unsupported buffer")
+
+        def read(self, n=-1):
+            return self._buf.read(n)
+
+    for factory in (PartialReadInto, NoReadInto, NoneReadInto, TypeErrorReadInto):
+        st = state.TFTPState(("127.0.0.1", 1), proto.OP_RRQ, "", "src", "octet")
+        st.file = factory(source)
+        st.owns_file = False
+        st.opts[proto.TFTP_OPTION_BLKSIZE] = 8
+        st.opts[proto.TFTP_OPTION_WINDOWSIZE] = 4
+        st.packetnum = 0
+        st.last_acked = 0
+        st.state = state.STATE_SEND
+
+        packets = st.start_sending()
+        chunks = [TFTPHelper.parseDATA(bytes(p[2:])) for p in packets]
+        assert chunks == [(1, b"01234567"), (2, b"89abcdef"), (3, b"gh")]
+        assert st._final_block == 3
+
+
+def test_handle_data_memoryview_reused_buffer_is_safe():
+    reused = bytearray(64)
+    chunks = [b"AAAAAAAA", b"BBBBBBBB", b"CCCC"]
+
+    # Standard BytesIO (zero-copy direct write).
+    receiver = make_receiver(blksize=8, windowsize=1, mode="octet")
+    with memoryview(reused) as full_mv:
+        for idx, chunk in enumerate(chunks, start=1):
+            reused[: len(chunk)] = chunk
+            sub = full_mv[: len(chunk)]
+            try:
+                receiver.handle_data(idx, sub)
+            finally:
+                sub.release()
+            # Overwrite immediately after handle_data returns.
+            reused[:] = b"\x00" * len(reused)
+            assert receiver.data is None
+    assert receiver.done
+    assert receiver.file.getvalue() == b"".join(chunks)
+
+    # Custom file-like object that stashes the argument to write() without copying.
+    class StashingWriter:
+        def __init__(self):
+            self.parts = []
+
+        def write(self, chunk):
+            self.parts.append(chunk)
+            return len(chunk)
+
+    writer = StashingWriter()
+    receiver2 = make_receiver(blksize=8, windowsize=1, mode="octet")
+    receiver2.file = writer
+    with memoryview(reused) as full_mv:
+        for idx, chunk in enumerate(chunks, start=1):
+            reused[: len(chunk)] = chunk
+            sub = full_mv[: len(chunk)]
+            try:
+                receiver2.handle_data(idx, sub)
+            finally:
+                sub.release()
+            reused[:] = b"\xff" * len(reused)
+            assert receiver2.data is None
+    assert receiver2.done
+    assert b"".join(writer.parts) == b"".join(chunks)

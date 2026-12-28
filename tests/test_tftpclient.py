@@ -934,3 +934,47 @@ def test_cli_timeout_flag_behavior(monkeypatch):
     assert captured["timeout"] == pytest.approx(5.0)
     assert captured["rfc1350"] is True
     assert proto.TFTP_OPTION_TIMEOUT not in captured["opts"]
+
+
+def test_memory_api_zero_extra_copies_and_buffer_types(server):
+    srv, root = server
+    payload = bytes(range(256)) * 12  # 3072 bytes
+    (root / "mem.bin").write_bytes(payload)
+
+    with TFTPClient(
+        ("127.0.0.1", srv.port),
+        {proto.TFTP_OPTION_BLKSIZE: 64, proto.TFTP_OPTION_WINDOWSIZE: 4},
+        timeout=0.5,
+    ) as client:
+        tb = client.get_to_memory("mem.bin")
+        assert tb == payload
+        assert isinstance(tb, TransferBytes)
+        assert isinstance(tb, bytes)
+        assert tb.result.data is tb
+        assert tb.data is tb
+
+        # put_from_memory accepts bytearray and sliced memoryview directly.
+        ba = bytearray(payload)
+        res_ba = client.put_from_memory(ba, "from-ba.bin")
+        assert res_ba.success
+        assert (root / "from-ba.bin").read_bytes() == payload
+
+        with memoryview(payload)[100:2500] as mv:
+            res_mv = client.put_from_memory(mv, "from-mv.bin")
+        assert res_mv.success
+        assert (root / "from-mv.bin").read_bytes() == payload[100:2500]
+
+        # Custom file-like collector storing chunks without copying is safe
+        # despite client receive-buffer reuse.
+        class Collector:
+            def __init__(self):
+                self.parts = []
+
+            def write(self, chunk):
+                self.parts.append(chunk)
+                return len(chunk)
+
+        collector = Collector()
+        res_col = client.get_file("mem.bin", fileobj=collector)
+        assert res_col.success
+        assert b"".join(collector.parts) == payload

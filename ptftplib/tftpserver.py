@@ -250,14 +250,63 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         self._dispatch(request)
 
     def _dispatch(self, request):
-        try:
-            opcode = proto.TFTPHelper.get_opcode(request)
-        except SyntaxError:
+        n = len(request)
+        if n < proto.TFTP_OPCODE_LEN:
             l.error("Can't find packet opcode, packet ignored")
             return
 
+        opcode = struct.unpack_from("!H", request, 0)[0]
         if not opcode:
             l.error("Can't find packet opcode, packet ignored")
+            return
+
+        if opcode == proto.OP_ACK:
+            if n != 4:
+                return
+            num = struct.unpack_from("!H", request, 2)[0]
+            if proto._LOG_PROTO:
+                if num > 0:
+                    proto.l.debug("  <   %s: #%d", proto.TFTP_OPS[proto.OP_ACK], num)
+                elif num == 0:
+                    proto.l.debug(
+                        "  <   %s: Transfer acknowledged.",
+                        proto.TFTP_OPS[proto.OP_ACK],
+                    )
+            try:
+                response = self._handle_ack(num)
+            except Exception:  # noqa: BLE001 - handler must not crash the server
+                l.exception("Error while handling packet from %s", self.client_address)
+                response = proto.TFTPHelper.createERROR(
+                    proto.ERROR_UNDEF, "Server error."
+                )
+            if response:
+                self.send_response(response)
+            return
+
+        if opcode == proto.OP_DATA:
+            if n < 4:
+                return
+            num = struct.unpack_from("!H", request, 2)[0]
+            payload = request[4:]
+            if proto._LOG_PROTO:
+                proto.l.debug(
+                    "  <  %s: #%d (%d bytes)",
+                    proto.TFTP_OPS[proto.OP_DATA],
+                    num,
+                    len(payload),
+                )
+            try:
+                response = self._handle_data(num, payload)
+            except Exception:  # noqa: BLE001 - handler must not crash the server
+                l.exception("Error while handling packet from %s", self.client_address)
+                response = proto.TFTPHelper.createERROR(
+                    proto.ERROR_UNDEF, "Server error."
+                )
+            finally:
+                if isinstance(payload, memoryview):
+                    payload.release()
+            if response:
+                self.send_response(response)
             return
 
         if opcode not in proto.TFTP_OPS:
@@ -275,8 +324,9 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
             )
             return
 
+        body = request[2:].tobytes() if isinstance(request, memoryview) else request[2:]
         try:
-            response = method(opcode, request[2:])
+            response = method(opcode, body)
         except Exception:  # noqa: BLE001 - handler must not crash the server
             l.exception("Error while handling packet from %s", self.client_address)
             response = proto.TFTPHelper.createERROR(proto.ERROR_UNDEF, "Server error.")
@@ -860,7 +910,9 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         except SyntaxError:
             # Ignore malformed ACK packets
             return None
+        return self._handle_ack(num)
 
+    def _handle_ack(self, num):
         peer_state = self.server.clients.get(self.client_address)
         if peer_state is None:
             return proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID)
@@ -924,7 +976,9 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         except SyntaxError:
             # Ignore malformed DATA packets
             return None
+        return self._handle_data(num, data)
 
+    def _handle_data(self, num, data):
         peer_state = self.server.clients.get(self.client_address)
         if peer_state is None:
             dally = self.server.dally_clients.get(self.client_address)
@@ -1394,7 +1448,11 @@ class TFTPServer:
                     break
                 l.debug("Error receiving UDP datagram: %s", exc)
                 break
-            handler.handle_datagram(bytes(recv_mv[:nbytes]), addr)
+            pkt_mv = recv_mv[:nbytes]
+            try:
+                handler.handle_datagram(pkt_mv, addr)
+            finally:
+                pkt_mv.release()
 
     def _service_transfers(self):
         now = time.monotonic()
