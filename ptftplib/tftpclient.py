@@ -624,7 +624,11 @@ class TFTPClient:
                 )
             ]
 
-        body = request[2:].tobytes() if isinstance(request, memoryview) else request[2:]
+        if isinstance(request, memoryview):
+            with request[2:] as body_mv:
+                body = body_mv.tobytes()
+        else:
+            body = request[2:]
         try:
             return handler(opcode, body)
         except SyntaxError:

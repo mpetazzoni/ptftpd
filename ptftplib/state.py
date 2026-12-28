@@ -21,6 +21,7 @@ import io
 import os
 import re
 import struct
+import tempfile
 import time
 
 from . import proto
@@ -31,6 +32,7 @@ _SAFE_MV_WRITE_TYPES = (
     io.FileIO,
     io.BytesIO,
 )
+_TEMP_FILE_WRAPPER = getattr(tempfile, "_TemporaryFileWrapper", None)
 
 
 def _can_write_memoryview(fileobj):
@@ -38,8 +40,10 @@ def _can_write_memoryview(fileobj):
     immediately without retaining a reference to the underlying buffer."""
     if type(fileobj) in _SAFE_MV_WRITE_TYPES:
         return True
-    inner = getattr(fileobj, "file", None)
-    return inner is not None and type(inner) in _SAFE_MV_WRITE_TYPES
+    if _TEMP_FILE_WRAPPER is not None and type(fileobj) is _TEMP_FILE_WRAPPER:
+        inner = getattr(fileobj, "file", None)
+        return inner is not None and type(inner) in _SAFE_MV_WRITE_TYPES
+    return False
 
 
 STATE_SEND = 1

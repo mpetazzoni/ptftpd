@@ -1,6 +1,7 @@
 """Unit tests for ptftplib.state (path jail, netascii, windowing, wrap)."""
 
 import io
+import tempfile
 import time
 
 import pytest
@@ -572,3 +573,72 @@ def test_handle_data_memoryview_reused_buffer_is_safe():
             assert receiver2.data is None
     assert receiver2.done
     assert b"".join(writer.parts) == b"".join(chunks)
+
+    # Custom wrapper holding a real BytesIO on .file must NOT be trusted for
+    # raw memoryview writes: it must receive independent bytes copies.
+    class CustomWrapperWithDotFile:
+        def __init__(self):
+            self.file = io.BytesIO()
+            self.parts = []
+
+        def write(self, chunk):
+            assert isinstance(chunk, bytes)
+            self.parts.append(chunk)
+            return self.file.write(chunk)
+
+    wrapped = CustomWrapperWithDotFile()
+    assert state._can_write_memoryview(wrapped) is False
+    with tempfile.NamedTemporaryFile(mode="w+b") as real_tmp:
+        assert state._can_write_memoryview(real_tmp) is True
+
+    receiver3 = make_receiver(blksize=8, windowsize=1, mode="octet")
+    receiver3.file = wrapped
+    with memoryview(reused) as full_mv:
+        for idx, chunk in enumerate(chunks, start=1):
+            reused[: len(chunk)] = chunk
+            sub = full_mv[: len(chunk)]
+            try:
+                receiver3.handle_data(idx, sub)
+            finally:
+                sub.release()
+            reused[:] = b"\xaa" * len(reused)
+            assert receiver3.data is None
+    assert receiver3.done
+    assert b"".join(wrapped.parts) == b"".join(chunks)
+    assert wrapped.file.getvalue() == b"".join(chunks)
+
+
+def test_send_readinto_exact_multiple_emits_empty_final_block():
+    source = b"01234567abcdefgh"  # exact 2 * blksize(8)
+
+    class ExactPartialReadInto:
+        def __init__(self, data, step=5):
+            self._data = data
+            self._pos = 0
+            self._step = step
+
+        def readinto(self, buf):
+            avail = len(self._data) - self._pos
+            if avail <= 0:
+                return 0
+            n = min(len(buf), self._step, avail)
+            buf[:n] = self._data[self._pos : self._pos + n]
+            self._pos += n
+            return n
+
+    for fileobj in (io.BytesIO(source), ExactPartialReadInto(source)):
+        st = state.TFTPState(("127.0.0.1", 1), proto.OP_RRQ, "", "src", "octet")
+        st.file = fileobj
+        st.owns_file = False
+        st.opts[proto.TFTP_OPTION_BLKSIZE] = 8
+        st.opts[proto.TFTP_OPTION_WINDOWSIZE] = 4
+        st.packetnum = 0
+        st.last_acked = 0
+        st.state = state.STATE_SEND
+
+        packets = st.start_sending()
+        assert len(packets) == 3
+        assert len(packets[2]) == 4
+        chunks = [TFTPHelper.parseDATA(bytes(p[2:])) for p in packets]
+        assert chunks == [(1, b"01234567"), (2, b"abcdefgh"), (3, b"")]
+        assert st._final_block == 3

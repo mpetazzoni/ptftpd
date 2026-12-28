@@ -1,9 +1,11 @@
 """Tests for the TFTP server (protocol, options, jail, dynamic loader)."""
 
+import errno
 import io
 import os
 import socket
 import subprocess
+import threading
 import time
 
 import pytest
@@ -1342,3 +1344,183 @@ def test_server_maintenance_is_timer_scheduled(tmp_path):
         assert calls["n"] < 20
     finally:
         srv.stop()
+
+
+def test_server_enobufs_backoff_avoids_busy_spin(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    payload = b"enobufs-payload!" * 20
+    (root / "nb.bin").write_bytes(payload)
+
+    srv = TFTPServer("127.0.0.1", str(root), port=0)
+    real_sock = srv._sock
+    enobufs_until = {"deadline": 0.0, "triggered": False, "enobufs_hits": 0}
+    write_reg_during_enobufs = []
+
+    class EnobufsSocketProxy:
+        def __getattr__(self, name):
+            return getattr(real_sock, name)
+
+        def sendto(self, data, addr):
+            now = time.monotonic()
+            if not enobufs_until["triggered"]:
+                enobufs_until["triggered"] = True
+                enobufs_until["deadline"] = now + 0.02
+            if now < enobufs_until["deadline"]:
+                enobufs_until["enobufs_hits"] += 1
+                raise OSError(errno.ENOBUFS, "No buffer space available")
+            return real_sock.sendto(data, addr)
+
+    real_select = srv._selector.select
+    select_calls = {"n": 0}
+
+    def counted_select(timeout=None):
+        select_calls["n"] += 1
+        if enobufs_until["triggered"] and time.monotonic() < enobufs_until["deadline"]:
+            write_reg_during_enobufs.append(srv._write_registered)
+        return real_select(timeout=timeout)
+
+    srv._sock = EnobufsSocketProxy()
+    srv._selector.select = counted_select
+    srv.start()
+    try:
+        received = raw_download(
+            srv.port,
+            "nb.bin",
+            opts={proto.TFTP_OPTION_BLKSIZE: 64, proto.TFTP_OPTION_WINDOWSIZE: 4},
+        )
+        assert received == payload
+        assert enobufs_until["enobufs_hits"] >= 1
+        # During ENOBUFS backoff, EVENT_WRITE must be disabled and select must
+        # sleep briefly instead of busy-spinning hundreds of times.
+        assert write_reg_during_enobufs and all(
+            reg is False for reg in write_reg_during_enobufs
+        )
+        assert enobufs_until["enobufs_hits"] < 30
+        assert not srv._send_queue
+        assert srv._write_registered is False
+    finally:
+        srv._sock = real_sock
+        srv.stop()
+
+
+def test_server_send_queue_freezes_memoryview_and_caps_overflow(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    with TFTPServer("127.0.0.1", str(root), port=0) as srv:
+        real_sock = srv._sock
+        sent = []
+        block = {"on": True}
+
+        class ControlledSocket:
+            def __getattr__(self, name):
+                return getattr(real_sock, name)
+
+            def sendto(self, data, addr):
+                if block["on"]:
+                    raise BlockingIOError(errno.EAGAIN, "would block")
+                sent.append((bytes(data), addr))
+                return len(data)
+
+        srv._sock = ControlledSocket()
+        try:
+            backing = bytearray(b"ORIGINAL")
+            mv = memoryview(backing)
+            assert srv._send_datagram(mv, ("127.0.0.1", 12345)) is True
+            # Overwrite and release the caller's memoryview immediately.
+            backing[:] = b"MUTATED!"
+            mv.release()
+
+            # Fill queue up to _MAX_SEND_QUEUE; further sends must be dropped.
+            while len(srv._send_queue) < tftpserver._MAX_SEND_QUEUE:
+                assert srv._send_datagram(b"pkt", ("127.0.0.1", 12345)) is True
+            assert srv._send_datagram(b"overflow", ("127.0.0.1", 12345)) is False
+            assert len(srv._send_queue) == tftpserver._MAX_SEND_QUEUE
+
+            block["on"] = False
+            srv._flush_send_queue()
+            assert not srv._send_queue
+            assert sent[0] == (b"ORIGINAL", ("127.0.0.1", 12345))
+            assert len(sent) == tftpserver._MAX_SEND_QUEUE
+        finally:
+            srv._sock = real_sock
+
+
+def test_server_restart_and_early_shutdown_close_races(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "hello.bin").write_bytes(b"restart-ok")
+
+    # start -> shutdown -> start restart works cleanly.
+    with TFTPServer("127.0.0.1", str(root), port=0) as srv:
+        t1 = srv.start()
+        assert t1 is not None and t1.is_alive()
+        assert raw_download(srv.port, "hello.bin") == b"restart-ok"
+        srv.shutdown()
+        assert not t1.is_alive()
+
+        t2 = srv.start()
+        assert t2 is not None and t2 is not t1 and t2.is_alive()
+        assert raw_download(srv.port, "hello.bin") == b"restart-ok"
+        srv.shutdown()
+        assert not t2.is_alive()
+
+    # Early shutdown() before serve_forever() enters its loop must not hang.
+    with TFTPServer("127.0.0.1", str(root), port=0) as srv:
+        srv.shutdown()
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        t.join(timeout=1.0)
+        assert not t.is_alive()
+
+    # Concurrent server_close() during serve_forever() startup must not race.
+    for _ in range(5):
+        srv = TFTPServer("127.0.0.1", str(root), port=0)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        srv.server_close()
+        t.join(timeout=1.0)
+        assert not t.is_alive()
+        assert srv.start() is None
+
+
+def test_default_stale_timeout_scales_with_retransmit_timeout(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "slow.bin").write_bytes(b"0123456789")
+
+    with TFTPServer("127.0.0.1", str(root), port=0, retransmit_timeout=15.0) as srv:
+        assert srv.stale_timeout >= 90.0
+        srv.start()
+        with RawPeer(timeout=1.0) as peer:
+            peer.server = ("127.0.0.1", srv.port)
+            # Non-RFC-2349 transfer (no timeout option negotiated).
+            peer.send(
+                TFTPHelper.createRRQ(
+                    "slow.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 8}
+                )
+            )
+            op, _data, _ = peer.recv_op()
+            assert op == proto.OP_OACK
+            peer.send(TFTPHelper.createACK(0))
+            op, data, _ = peer.recv_op()
+            assert op == proto.OP_DATA
+            assert TFTPHelper.parseDATA(data[2:]) == (1, b"01234567")
+
+            client_addr = peer.sock.getsockname()
+            assert client_addr in srv.client_registry
+            peer_state = srv.client_registry[client_addr]
+            assert proto.TFTP_OPTION_TIMEOUT not in peer_state.opts
+
+            # 11s idle (> STATE_TIMEOUT_SECS=10, < retransmit_timeout=15):
+            # peer must NOT be purged as stale.
+            peer_state.last_activity = time.monotonic() - 11.0
+            srv._service_transfers()
+            assert client_addr in srv.client_registry
+
+            peer.send(TFTPHelper.createACK(1))
+            op, data, _ = peer.recv_op()
+            assert op == proto.OP_DATA
+            assert TFTPHelper.parseDATA(data[2:]) == (2, b"89")
+            peer.send(TFTPHelper.createACK(2))
+        assert wait_until(lambda: not srv.client_registry)
