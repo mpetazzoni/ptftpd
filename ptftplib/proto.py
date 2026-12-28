@@ -21,6 +21,10 @@
 Implements the packet formats and option parsing from RFC1350 (TFTP),
 RFC2347 (option extension), RFC2348 (blocksize), RFC2349 (timeout and
 transfer size) and RFC7440 (windowsize).
+
+The RFC2349 timeout option is parsed and honored by both the server and the
+client.  Strict RFC1350 mode disables option negotiation, but 16-bit block
+number wraparound is always performed as required by RFC1350.
 """
 
 import re
@@ -59,11 +63,12 @@ TFTP_DEFAULT_WINDOW_SIZE = 1
 # Enhanced window size for LAN networks
 TFTP_LAN_WINDOW_SIZE = 8
 
-# Maximum packet number (2^16). When reached, we may want to wraparound and
-# reset to TFTP_PACKETNUM_RESET to continue transfer.
+# Maximum packet number (2^16). Block numbers wrap around from 65535 back
+# to TFTP_PACKETNUM_RESET (0) as required by RFC1350, including in strict
+# RFC1350 mode.
 TFTP_PACKETNUM_MAX = 65536
 
-# Packet number value for reset (see above)
+# Packet number value for wraparound (see above)
 TFTP_PACKETNUM_RESET = 0
 
 # Maximum 16-bit packet number value.
@@ -141,6 +146,14 @@ TFTP_TIMEOUT_MAX = 255
 
 TFTP_WINDOWSIZE_MIN = 1
 TFTP_WINDOWSIZE_MAX = 65535
+
+# Safe upper bound for a negotiated window size.  parse_options() still
+# accepts the full RFC7440 range, but servers clamp the negotiated value to
+# this limit before echoing it in an OACK so an untrusted request cannot make
+# a peer buffer an unbounded number of packets.  Keeping the cap well below
+# 2^15 also preserves unambiguous 16-bit block-number comparisons between
+# in-flight packets and duplicate/future ACK classification.
+TFTP_WINDOWSIZE_CAP = 64
 
 
 def octet_to_netascii(data):

@@ -23,11 +23,12 @@
 pTFTPd is a simple TFTP daemon written in Python. It fully supports
 the TFTP specification as defined in RFC1350. It also supports the
 TFTP Option Extension protocol (per RFC2347), the block size option as
-defined in RFC2348, the transfer size option from RFC2349 and the
-windowsize option from RFC7440.
+defined in RFC2348, the timeout interval and transfer size options from
+RFC2349 and the windowsize option from RFC7440 (negotiated window sizes
+are capped to a safe upper bound).
 
-Note that this program currently does *not* support the timeout
-interval option from RFC2349 beyond passing it through.
+Strict RFC1350 mode disables option negotiation, but 16-bit block number
+wraparound is always performed as required by RFC1350.
 """
 
 import argparse
@@ -36,13 +37,16 @@ import io
 import logging
 import os
 import re
+import secrets
 import socket
 import socketserver
+import stat
 import struct
 import subprocess
 import sys
 import threading
 import time
+from functools import lru_cache
 
 try:
     import fcntl
@@ -161,12 +165,14 @@ def get_ip_config_for_iface(iface):
     raise TFTPServerConfigurationError(f"Unknown network interface {iface}")
 
 
+@lru_cache(maxsize=1)
 def get_max_udp_datagram_size():
     """Retrieve the maximum UDP datagram size allowed by the system.
 
     The BSD/macOS sysctl is used when available, but failures (Linux,
     Windows, missing sysctl, permissions) fall back silently to the maximum
-    IPv4 UDP payload size instead of emitting subprocess noise.
+    IPv4 UDP payload size instead of emitting subprocess noise.  The result
+    is cached because querying sysctl forks a subprocess.
     """
     sysctl = getattr(subprocess, "check_output", None)
     if sysctl is not None:
@@ -284,14 +290,14 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         for message in self._normalize_packets(response):
             sock.sendto(message, self.client_address)
 
-    def _respond(self, peer_state, response):
+    def _respond(self, peer_state, response, touch=True):
         packets = self._normalize_packets(response)
         if not packets:
             return
         sock = getattr(self, "socket", self.server.socket)
         for message in packets:
             sock.sendto(message, self.client_address)
-        if peer_state is not None:
+        if peer_state is not None and touch:
             peer_state.mark_sent()
         return
 
@@ -320,13 +326,112 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         code = getattr(exc, "errno", None)
         if code == errno.ENOENT:
             return proto.ERROR_FILE_NOT_FOUND
-        if code in (errno.EACCES, errno.EPERM, errno.EISDIR):
+        if code in (
+            errno.EACCES,
+            errno.EPERM,
+            errno.EISDIR,
+            errno.ELOOP,
+            getattr(errno, "EMLINK", None),
+        ):
             return proto.ERROR_ACCESS_VIOLATION
         if code == errno.ENOSPC:
             return proto.ERROR_DISK_FULL
         if code == errno.EEXIST:
             return proto.ERROR_FILE_ALREADY_EXISTS
         return proto.ERROR_UNDEF
+
+    def _path_within_root(self, path):
+        root = self.server.root
+        try:
+            return os.path.commonpath([root, path]) == root
+        except ValueError:
+            return False
+
+    def _safe_parent_dir(self, filepath):
+        """Return the target's parent directory after verifying it is a real
+        directory inside the jail (no symlink swap out of or into the jail)."""
+        parent = os.path.dirname(filepath)
+        if not parent:
+            raise PermissionError(errno.EACCES, "invalid target directory")
+        real_parent = os.path.realpath(parent)
+        if real_parent != parent or not self._path_within_root(real_parent):
+            raise OSError(errno.ELOOP, "symlinked path is not allowed", parent)
+        if not os.path.isdir(real_parent):
+            raise FileNotFoundError(errno.ENOENT, "no such directory", parent)
+        return parent
+
+    def _create_temp_upload(self, parent):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        for _ in range(100):
+            path = os.path.join(parent, f".ptftpd-{secrets.token_hex(8)}.tmp")
+            try:
+                fd = os.open(path, flags, 0o666)
+            except FileExistsError:
+                continue
+            return fd, path
+        raise FileExistsError(errno.EEXIST, "unable to create temporary file")
+
+    def _validate_upload_target(self, filepath):
+        """Reject symlink, directory and other non-regular targets."""
+        try:
+            st = os.lstat(filepath)
+        except FileNotFoundError:
+            st = None
+        if st is None:
+            return
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, "symlinked target is not allowed", filepath)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(errno.EISDIR, "target is a directory", filepath)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(
+                errno.EACCES, "target is not a regular file", filepath
+            )
+
+    def _commit_upload(self, peer_state):
+        """Atomically move a completed overwrite upload into place."""
+        temp_path = peer_state.temp_filepath
+        if temp_path is None:
+            return
+        target = peer_state.filepath
+        self._safe_parent_dir(target)
+        self._validate_upload_target(target)
+        real_target = os.path.realpath(target)
+        if real_target != target or not self._path_within_root(real_target):
+            raise OSError(errno.ELOOP, "symlinked target is not allowed", target)
+        real_temp = os.path.realpath(temp_path)
+        if not self._path_within_root(real_temp):
+            raise PermissionError(errno.EACCES, "temporary file outside root")
+        os.replace(temp_path, target)
+        peer_state.temp_filepath = None
+        peer_state.remove_on_purge = False
+
+    def _safe_open_rrq(self, filepath):
+        """Open a file for reading without following a symlink in the final
+        path component (guards against a symlink swapped in after jail check)."""
+        if os.path.realpath(filepath) != filepath:
+            raise OSError(errno.ELOOP, "symlinked path is not allowed", filepath)
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        fd = os.open(filepath, flags)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                raise IsADirectoryError(errno.EISDIR, "is a directory", filepath)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(errno.EACCES, "not a regular file", filepath)
+            fileobj = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fileobj, st.st_size
 
     def _load_dynamic(self, filename):
         """Call the configured dynamic file handler and normalize its
@@ -401,6 +506,14 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
             )
             parsed[proto.TFTP_OPTION_BLKSIZE] = max_blksize
 
+        if parsed[proto.TFTP_OPTION_WINDOWSIZE] > proto.TFTP_WINDOWSIZE_CAP:
+            l.info(
+                "Restricting window size from %d to %d to bound memory use.",
+                parsed[proto.TFTP_OPTION_WINDOWSIZE],
+                proto.TFTP_WINDOWSIZE_CAP,
+            )
+            parsed[proto.TFTP_OPTION_WINDOWSIZE] = proto.TFTP_WINDOWSIZE_CAP
+
         peer_state.set_opts(parsed)
 
         oack = {}
@@ -470,8 +583,7 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         filesize = 0
         open_error = None
         try:
-            fileobj = open(peer_state.filepath, "rb")  # noqa: SIM115 - owned by transfer state
-            filesize = os.fstat(fileobj.fileno()).st_size
+            fileobj, filesize = self._safe_open_rrq(peer_state.filepath)
         except OSError as exc:
             open_error = exc
             if fileobj is not None:
@@ -621,16 +733,35 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
             return proto.TFTPHelper.createERROR(proto.ERROR_OPTION_NEGOCIATION)
 
         try:
-            if exists:
-                if os.path.isdir(peer_state.filepath):
-                    raise IsADirectoryError(peer_state.filepath)
-                fileobj = open(peer_state.filepath, "wb")  # noqa: SIM115 - owned by transfer state
+            parent = self._safe_parent_dir(peer_state.filepath)
+            if self.server.allow_overwrite:
+                # Write to a securely created temporary file in the same
+                # directory and atomically replace the target only once the
+                # upload has completed successfully.
+                self._validate_upload_target(peer_state.filepath)
+                fd, temp_path = self._create_temp_upload(parent)
+                try:
+                    fileobj = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+                    raise
+                peer_state.temp_filepath = temp_path
             else:
                 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
                 if hasattr(os, "O_NOFOLLOW"):
                     flags |= os.O_NOFOLLOW
+                if hasattr(os, "O_CLOEXEC"):
+                    flags |= os.O_CLOEXEC
                 fd = os.open(peer_state.filepath, flags, 0o666)
-                fileobj = os.fdopen(fd, "wb")
+                try:
+                    fileobj = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    raise
         except FileExistsError:
             peer_state.state = state.STATE_ERROR
             peer_state.error = proto.ERROR_FILE_ALREADY_EXISTS
@@ -690,8 +821,6 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         if peer_state is None:
             return proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID)
 
-        peer_state.retransmit_count = 0
-
         if peer_state.op == proto.OP_WRQ:
             # We are receiving an upload; an ACK is only valid as a
             # duplicate of the initial ACK(0), otherwise it is illegal.
@@ -700,7 +829,9 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
                 and num == 0
                 and peer_state._last_received is None
             ):
-                return self._respond(peer_state, peer_state._initial_response)
+                return self._respond(
+                    peer_state, peer_state._initial_response, touch=False
+                )
             l.error(
                 "Unexpected ACK in WRQ transfer.",
                 extra=peer_state.extra(notify.TRANSFER_FAILED),
@@ -714,14 +845,16 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         if peer_state.state == state.STATE_ERROR:
             return self._fail(peer_state, peer_state.error)
 
+        progress_before = peer_state.progress_seq
         packets = peer_state.ack_received(num)
+        progressed = peer_state.progress_seq != progress_before
 
         if peer_state.state == state.STATE_ERROR:
             l.error(
                 "Got ACK with incoherent data packet number. Aborting transfer.",
                 extra=peer_state.extra(notify.TRANSFER_FAILED),
             )
-            self._respond(peer_state, packets)
+            self._respond(peer_state, packets, touch=False)
             self._remove_state(peer_state, purge=False)
             return None
 
@@ -736,7 +869,7 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
             self._remove_state(peer_state, purge=False)
             return None
 
-        return self._respond(peer_state, packets)
+        return self._respond(peer_state, packets, touch=progressed)
 
     def serveDATA(self, op, request):
         """
@@ -759,10 +892,10 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
                 # Re-ACK a retransmitted final DATA after our final ACK was
                 # lost; the file transfer itself already completed.
                 dally.dally_until = time.monotonic() + self.server.dally_timeout
-                return self._respond(dally, proto.TFTPHelper.createACK(dally.packetnum))
+                return self._respond(
+                    dally, proto.TFTPHelper.createACK(dally.packetnum), touch=False
+                )
             return proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID)
-
-        peer_state.retransmit_count = 0
 
         if peer_state.op != proto.OP_WRQ or peer_state.state != state.STATE_RECV:
             l.error("Unexpected DATA!", extra=peer_state.extra(notify.TRANSFER_FAILED))
@@ -772,19 +905,40 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
                 proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP),
             )
 
+        progress_before = peer_state.progress_seq
         packets = peer_state.handle_data(num, data)
+        progressed = peer_state.progress_seq != progress_before
 
         if peer_state.state == state.STATE_ERROR:
             l.error(
                 "Error receiving DATA packet!",
                 extra=peer_state.extra(notify.TRANSFER_FAILED),
             )
-            self._respond(peer_state, packets)
+            self._respond(peer_state, packets, touch=False)
             self._remove_state(peer_state, purge=True)
             return None
 
         if peer_state.done:
-            self._respond(peer_state, packets)
+            try:
+                self._commit_upload(peer_state)
+            except OSError as exc:
+                error_code = self._map_os_error(exc)
+                if error_code == proto.ERROR_UNDEF:
+                    error_code = proto.ERROR_ACCESS_VIOLATION
+                l.warning(
+                    "Error finalizing upload of %s: %s",
+                    peer_state.filename,
+                    exc,
+                    extra=peer_state.extra(notify.TRANSFER_FAILED),
+                )
+                self._respond(
+                    peer_state,
+                    proto.TFTPHelper.createERROR(error_code),
+                    touch=False,
+                )
+                self._remove_state(peer_state, purge=True)
+                return None
+            self._respond(peer_state, packets, touch=progressed)
             l.debug("  <  DATA: %d packet(s) received.", peer_state.total_packets)
             l.debug("  >   ACK: Transfer complete, %d byte(s).", peer_state.filesize)
             l.info(
@@ -799,7 +953,7 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
             self.server.dally_clients[self.client_address] = peer_state
             return None
 
-        return self._respond(peer_state, packets)
+        return self._respond(peer_state, packets, touch=progressed)
 
     def serveERROR(self, op, request):
         """
@@ -861,7 +1015,7 @@ class TFTPServerGarbageCollector(threading.Thread):
         while not self._stop_event.wait(10):
             toremove = []
             for peer, peer_state in list(self.clients.items()):
-                delta = time.time() - peer_state.last_seen
+                delta = time.monotonic() - peer_state.last_activity
                 if delta > state.STATE_TIMEOUT_SECS:
                     if peer_state.state != state.STATE_ERROR:
                         l.debug(
@@ -945,10 +1099,9 @@ class TFTPServer:
             )
 
     def _service_transfers(self):
-        now_wall = time.time()
         now = time.monotonic()
         for peer, peer_state in list(self.client_registry.items()):
-            if now_wall - peer_state.last_seen > self.stale_timeout:
+            if now - peer_state.last_activity > self.stale_timeout:
                 l.debug("Removed stale peer %s:%d.", *peer)
                 self.client_registry.pop(peer, None)
                 if peer_state.op == proto.OP_WRQ:
@@ -978,17 +1131,19 @@ class TFTPServer:
                 continue
 
             packets = peer_state.retransmit_packets()
-            if packets:
-                try:
-                    for packet in packets:
-                        self.server.socket.sendto(packet, peer)
-                except OSError as exc:
-                    l.debug("Error retransmitting to %s:%d: %s", *peer, exc)
-                    continue
-                peer_state.retransmit_count += 1
-                l.debug("Retransmitting %d packet(s) to %s:%d.", len(packets), *peer)
-            # Reset the timer even if there was nothing to resend.
+            if not packets:
+                # Nothing to resend: do not refresh the activity timer, so
+                # the transfer can still go stale normally.
+                continue
+            try:
+                for packet in packets:
+                    self.server.socket.sendto(packet, peer)
+            except OSError as exc:
+                l.debug("Error retransmitting to %s:%d: %s", *peer, exc)
+                continue
+            peer_state.retransmit_count += 1
             peer_state.mark_sent()
+            l.debug("Retransmitting %d packet(s) to %s:%d.", len(packets), *peer)
 
         for peer, peer_state in list(self.dally_registry.items()):
             dally_until = peer_state.dally_until or 0

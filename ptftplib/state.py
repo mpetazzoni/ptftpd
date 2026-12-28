@@ -36,6 +36,28 @@ STATE_MAX_RETRIES = 5
 
 _BLOCK_HALF = 0x8000
 
+_IS_WINDOWS = os.name == "nt"
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def _validate_windows_path(normalized):
+    """Reject components that are unsafe on Windows (alternate data streams,
+    trailing dots/spaces and reserved device names)."""
+    for component in normalized.split("/"):
+        if not component:
+            continue
+        if ":" in component:
+            raise ValueError("Windows alternate data streams are not allowed")
+        if component.endswith((" ", ".")):
+            raise ValueError("invalid Windows path component")
+        base = component.split(".", 1)[0].rstrip(" ").upper()
+        if base in _WINDOWS_RESERVED_NAMES:
+            raise ValueError("reserved Windows device name")
+
 
 def resolve_path(root, filename):
     """Resolve ``filename`` safely inside ``root``.
@@ -44,10 +66,13 @@ def resolve_path(root, filename):
     path separators on every platform, leading slashes are stripped, and the
     result is canonicalized with realpath and verified with commonpath.  This
     rejects both ``..`` traversal, symlink escapes and sibling-prefix paths
-    (``/root-evil`` when root is ``/root``).
+    (``/root-evil`` when root is ``/root``).  On Windows, alternate data
+    stream separators, trailing dots/spaces and reserved device names are
+    also rejected; normal Unix filenames are left untouched on POSIX.
 
     Raises:
-      ValueError: if the resulting path is not inside root.
+      ValueError: if the resulting path is not inside root or contains an
+        unsafe Windows-only component.
     """
 
     if filename is None or "\x00" in filename:
@@ -64,6 +89,9 @@ def resolve_path(root, filename):
     normalized = normalized.lstrip("/")
     if not normalized:
         raise ValueError("empty path")
+
+    if _IS_WINDOWS:
+        _validate_windows_path(normalized)
 
     candidate = os.path.realpath(os.path.join(root_abs, normalized))
     try:
@@ -123,6 +151,7 @@ class TFTPState:
         # write to
         self.owns_file = True  # Close self.file when done
         self.remove_on_purge = False  # Delete self.filepath on purge
+        self.temp_filepath = None  # Temp upload path for atomic replacement
         self.filesize = 0  # File size in bytes
         self.state = None  # Current transaction state
         # (send/recv/last/error)
@@ -135,11 +164,15 @@ class TFTPState:
         }
         self.oack_opts = None  # Options to echo in an OACK
 
-        now = time.time()
+        now = time.monotonic()
         self.last_seen = now
-        self.last_activity = time.monotonic()
+        self.last_activity = now
         self.last_sent_time = None
         self.retransmit_count = 0
+        # Incremented only when in-window progress is made; used by the
+        # client to decide whether retries may be reset and by the server to
+        # avoid refreshing activity timers for duplicate/ignored packets.
+        self.progress_seq = 0
 
         self.packetnum = None  # Current data packet number
         self.last_acked = 0  # Packet number of the last acked
@@ -218,25 +251,37 @@ class TFTPState:
     def purge(self):
         """
         Remove the used file on demand (for failed uploads, for example).
+
+        For an unconditional-overwrite upload the data lives in a temporary
+        file next to the target: only that temporary file is removed, never
+        the original target file.
         """
 
         self.close_file()
-        if self.filepath and self.remove_on_purge:
-            try:
-                os.remove(self.filepath)
+        if self.temp_filepath:
+            path = self.temp_filepath
+        elif self.filepath and self.remove_on_purge:
+            path = self.filepath
+        else:
+            return False
+        try:
+            os.remove(path)
+            if path == self.temp_filepath:
+                self.temp_filepath = None
+            else:
                 self.remove_on_purge = False
-                return True
-            except OSError:
-                return False
-        return False
+            return True
+        except OSError:
+            return False
 
     def ping(self):
         """
         Update the last seen value to restart the watchdog.
         """
 
-        self.last_seen = time.time()
-        self.last_activity = time.monotonic()
+        now = time.monotonic()
+        self.last_seen = now
+        self.last_activity = now
         self.retransmit_count = 0
 
     def mark_sent(self):
@@ -280,6 +325,15 @@ class TFTPState:
             new_opts[proto.TFTP_OPTION_BLKSIZE] = proto.TFTP_DEFAULT_PACKET_SIZE
         if proto.TFTP_OPTION_WINDOWSIZE not in new_opts:
             new_opts[proto.TFTP_OPTION_WINDOWSIZE] = proto.TFTP_DEFAULT_WINDOW_SIZE
+        else:
+            try:
+                windowsize = int(new_opts[proto.TFTP_OPTION_WINDOWSIZE])
+            except (TypeError, ValueError):
+                windowsize = proto.TFTP_DEFAULT_WINDOW_SIZE
+            new_opts[proto.TFTP_OPTION_WINDOWSIZE] = max(
+                proto.TFTP_WINDOWSIZE_MIN,
+                min(windowsize, proto.TFTP_WINDOWSIZE_CAP),
+            )
 
         self.opts = new_opts
 
@@ -341,10 +395,14 @@ class TFTPState:
         )
         windowsize = max(
             1,
-            int(
-                self.opts.get(
-                    proto.TFTP_OPTION_WINDOWSIZE, proto.TFTP_DEFAULT_WINDOW_SIZE
-                )
+            min(
+                int(
+                    self.opts.get(
+                        proto.TFTP_OPTION_WINDOWSIZE,
+                        proto.TFTP_DEFAULT_WINDOW_SIZE,
+                    )
+                ),
+                proto.TFTP_WINDOWSIZE_CAP,
             ),
         )
         packets = []
@@ -385,14 +443,18 @@ class TFTPState:
         ACKs cause retransmission of the current unacknowledged window
         instead of advancing the transfer; invalid future ACKs abort with an
         error packet.
-        """
-        self.ping()
 
+        Activity timers and the retransmit counter are only refreshed when
+        the ACK advances the transfer; duplicate or ignored ACKs must not
+        keep a stale transfer alive.
+        """
         if self.state == STATE_SEND_OACK:
             if num != 0:
                 self.state = STATE_ERROR
                 self.error = proto.ERROR_ILLEGAL_OP
                 return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
+            self.ping()
+            self.progress_seq += 1
             self.state = STATE_SEND
             return self._fill_window()
 
@@ -403,6 +465,8 @@ class TFTPState:
 
         if not self._sent:
             if num == 0:
+                self.ping()
+                self.progress_seq += 1
                 self.last_acked = 0
                 self._dup_ack_retransmitted = False
                 return self._fill_window()
@@ -419,6 +483,8 @@ class TFTPState:
                 break
 
         if index is not None:
+            self.ping()
+            self.progress_seq += 1
             del self._sent[: index + 1]
             self.last_acked = num
             self._dup_ack_retransmitted = False
@@ -434,7 +500,9 @@ class TFTPState:
                 return self._fill_window()
             return []
 
-        # Not in the current window: duplicate old ACK?
+        # Not in the current window: duplicate old ACK?  The negotiated
+        # window is capped well below _BLOCK_HALF, so in-flight block
+        # numbers and future ACKs cannot wrap into the duplicate range.
         is_duplicate = num == self.last_acked
         if not is_duplicate:
             diff = (num - self.last_acked) & proto.TFTP_PACKETNUM_MASK
@@ -444,7 +512,8 @@ class TFTPState:
             # Retransmit the current unacknowledged window rather than
             # advancing the stream (fixes issue #30).  Only do this once per
             # acknowledged window so duplicate ACK storms cannot cause a
-            # retransmission amplification loop.
+            # retransmission amplification loop.  Do not refresh activity
+            # timers or retry counters for duplicate ACKs.
             if self._dup_ack_retransmitted:
                 return []
             self._dup_ack_retransmitted = True
@@ -522,7 +591,6 @@ class TFTPState:
         diff = (num - expected) & proto.TFTP_PACKETNUM_MASK
 
         if diff == 0:
-            self.ping()
             self.data = data
             final = len(data) < blksize
             if self.mode == "netascii":
@@ -540,15 +608,21 @@ class TFTPState:
                     return self._error_packets(proto.ERROR_DISK_FULL)
                 return self._error_packets(proto.ERROR_UNDEF)
 
+            self.ping()
+            self.progress_seq += 1
             self.total_packets += 1
             self._last_received = num
             self._ack_count += 1
             windowsize = max(
                 1,
-                int(
-                    self.opts.get(
-                        proto.TFTP_OPTION_WINDOWSIZE, proto.TFTP_DEFAULT_WINDOW_SIZE
-                    )
+                min(
+                    int(
+                        self.opts.get(
+                            proto.TFTP_OPTION_WINDOWSIZE,
+                            proto.TFTP_DEFAULT_WINDOW_SIZE,
+                        )
+                    ),
+                    proto.TFTP_WINDOWSIZE_CAP,
                 ),
             )
 
@@ -570,9 +644,10 @@ class TFTPState:
 
         if diff >= _BLOCK_HALF:
             # Duplicate or already-received block: re-acknowledge without
-            # writing the data again.  Only re-send the ACK for the block
-            # that was actually acknowledged (the end of the previous
-            # window), to avoid ACK storms on window retransmissions.
+            # writing the data again or refreshing activity timers.  Only
+            # re-send the ACK for the block that was actually acknowledged
+            # (the end of the previous window), to avoid ACK storms on
+            # window retransmissions.
             if (
                 self._ack_count == 0
                 and self._last_ack_sent is not None
@@ -583,7 +658,8 @@ class TFTPState:
                 return [self._initial_response]
             return []
 
-        # Out-of-order future packet: ignore it, the sender will retransmit.
+        # Out-of-order future packet: ignore it, the sender will retransmit;
+        # do not refresh timers or retry counters for it.
         return []
 
     # ------------------------------------------------------------------

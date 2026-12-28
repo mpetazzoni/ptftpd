@@ -59,6 +59,7 @@ def test_client_factory_context_manager_and_raise_on_error(tmp_path):
             port=srv.port,
             exts={proto.TFTP_OPTION_BLKSIZE: 16},
             timeout=0.5,
+            dally_timeout=0.01,
         )
         assert isinstance(c, TFTPClient)
         with c as opened:
@@ -164,6 +165,35 @@ def test_incomplete_wrq_cleaned_up_on_server_close(tmp_path):
         assert (root / "partial.bin").exists()
         srv.server_close()
         assert not (root / "partial.bin").exists()
+    finally:
+        sock.close()
+        srv.stop()
+
+
+def test_incomplete_overwrite_wrq_preserves_target_on_server_close(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    target = root / "over.bin"
+    target.write_bytes(b"original bytes")
+    srv = TFTPServer("127.0.0.1", str(root), port=0, allow_overwrite=True)
+    srv.start()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(1.0)
+    try:
+        sock.sendto(
+            TFTPHelper.createWRQ("over.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 8}),
+            ("127.0.0.1", srv.port),
+        )
+        data, _ = sock.recvfrom(65535)
+        assert TFTPHelper.get_opcode(data) == proto.OP_OACK
+        sock.sendto(TFTPHelper.createDATA(1, b"12345678"), ("127.0.0.1", srv.port))
+        data, _ = sock.recvfrom(65535)
+        assert TFTPHelper.get_opcode(data) == proto.OP_ACK
+        assert target.read_bytes() == b"original bytes"
+        srv.server_close()
+        assert target.read_bytes() == b"original bytes"
+        assert [p.name for p in root.iterdir()] == ["over.bin"]
     finally:
         sock.close()
         srv.stop()
