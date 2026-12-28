@@ -39,6 +39,11 @@ Block size in bytes (default: 1400).
 .TP
 .RB \-w " WINDOWSIZE", " " \-\-windowsize= "WINDOWSIZE"
 Streaming window size in packets (default: 8; capped at 64).
+.TP
+.B \-\-dally-timeout=SECONDS
+Keep listening after a completed download to re-ACK a retransmitted final
+DATA block (default: twice the negotiated timeout). Use 0 to return to the
+prompt immediately.
 .SH COMMANDS
 .TP 12
 ?, help
@@ -60,7 +65,10 @@ Show or set the window size (capped at 64).
 Download
 .IR filename .
 Use \-f to overwrite an existing local file. Downloads use a temporary file
-that is moved into place only on success.
+that is moved into place only on success. After completion the client waits
+briefly (see
+.BR \-\-dally-timeout )
+before returning to the prompt.
 .TP
 .RB p, " " put " filename"
 Upload

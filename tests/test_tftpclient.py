@@ -590,6 +590,7 @@ def test_client_cli_legacy_get_put_and_argparse(server, tmp_path, monkeypatch, c
         "--mode",
         "--blksize",
         "--windowsize",
+        "--dally-timeout",
         "--rfc1350",
     ):
         assert flag in outs
@@ -615,7 +616,190 @@ def test_client_cli_legacy_get_put_and_argparse(server, tmp_path, monkeypatch, c
     assert opts.mode == "netascii"
     assert opts.blksize == 512
     assert opts.windowsize == 4
+    assert opts.dally_timeout is None
     assert opts.rfc1350 is True
+    assert parser.parse_args(["--dally-timeout", "0.5"]).dally_timeout == 0.5
+    assert tftpclient.main(["--dally-timeout", "-1"]) == 2
     assert tftpclient.main(["-b", "1"]) == 2
     assert tftpclient.main(["-w", "70000"]) == 2
     assert tftpclient.main(["-p", "notanumber"]) == 2
+
+
+class FakeOACKServer:
+    """Minimal UDP peer that answers the first request with an OACK."""
+
+    def __init__(self, oack_opts, send_data=None):
+        self.oack_opts = oack_opts
+        self.send_data = send_data
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.settimeout(1.0)
+        self.port = self.sock.getsockname()[1]
+        self.request = None
+        self.response = None
+        self.final_response = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        try:
+            request, addr = self.sock.recvfrom(65535)
+            self.request = request
+            self.sock.sendto(TFTPHelper.createOACK(self.oack_opts), addr)
+            response, _ = self.sock.recvfrom(65535)
+            self.response = response
+            op = TFTPHelper.get_opcode(response)
+            if op == proto.OP_ACK and self.send_data is not None:
+                self.sock.sendto(self.send_data, addr)
+                self.final_response, _ = self.sock.recvfrom(65535)
+            elif op == proto.OP_ACK:
+                # Abort an accepted OACK promptly so no dally wait is needed.
+                self.sock.sendto(
+                    TFTPHelper.createERROR(proto.ERROR_UNDEF, "stop"), addr
+                )
+        except OSError:
+            pass
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.thread.join(timeout=2)
+        self.sock.close()
+
+
+def test_client_rejects_unrequested_oack_timeout_without_waiting():
+    with (
+        FakeOACKServer({proto.TFTP_OPTION_TIMEOUT: "255"}) as fake,
+        TFTPClient(("127.0.0.1", fake.port), timeout=0.5, dally_timeout=None) as client,
+    ):
+        started = time.monotonic()
+        data = client.get_to_memory("x")
+        elapsed = time.monotonic() - started
+        assert client.timeout == pytest.approx(0.5)
+        assert client.dally_timeout == pytest.approx(1.0)
+        assert proto.TFTP_OPTION_TIMEOUT not in client.negotiated_opts
+        assert proto.TFTP_OPTION_TIMEOUT not in client.PTFTP_STATE.opts
+    assert not data.success
+    assert data.error_code == proto.ERROR_OPTION_NEGOCIATION
+    assert elapsed < 0.5
+    assert fake.response is not None
+    assert TFTPHelper.get_opcode(fake.response) == proto.OP_ERROR
+    code, _msg = TFTPHelper.parseERROR(fake.response[2:])
+    assert code == proto.ERROR_OPTION_NEGOCIATION
+
+
+@pytest.mark.parametrize(
+    "oack_opts,client_kwargs",
+    [
+        ({proto.TFTP_OPTION_WINDOWSIZE: "4"}, {"opts": {proto.TFTP_OPTION_BLKSIZE: 8}}),
+        ({proto.TFTP_OPTION_BLKSIZE: "8"}, {"rfc1350": True}),
+        ({proto.TFTP_OPTION_TSIZE: "5"}, {"rfc1350": True}),
+        ({proto.TFTP_OPTION_TIMEOUT: "5"}, {"rfc1350": True}),
+    ],
+)
+def test_client_rejects_unrequested_oack_options(oack_opts, client_kwargs):
+    opts = client_kwargs.get("opts")
+    rfc1350 = client_kwargs.get("rfc1350", False)
+    with (
+        FakeOACKServer(oack_opts) as fake,
+        TFTPClient(
+            ("127.0.0.1", fake.port),
+            opts=opts,
+            rfc1350=rfc1350,
+            timeout=0.5,
+            dally_timeout=0,
+        ) as client,
+    ):
+        data = client.get_to_memory("x")
+    assert not data.success
+    assert data.error_code == proto.ERROR_OPTION_NEGOCIATION
+    assert fake.response is not None
+    assert TFTPHelper.get_opcode(fake.response) == proto.OP_ERROR
+
+
+@pytest.mark.parametrize(
+    "server_timeout,expected_timeout,dally_override,expected_dally",
+    [
+        (5, 2.0, None, 4.0),
+        (1, 1.0, None, 2.0),
+        (5, 2.0, 0.25, 0.25),
+    ],
+)
+def test_client_clamps_requested_oack_timeout_and_keeps_dally_bounded(
+    server_timeout, expected_timeout, dally_override, expected_dally
+):
+    with (
+        FakeOACKServer({proto.TFTP_OPTION_TIMEOUT: str(server_timeout)}) as fake,
+        TFTPClient(
+            ("127.0.0.1", fake.port),
+            opts={
+                proto.TFTP_OPTION_BLKSIZE: 8,
+                proto.TFTP_OPTION_TIMEOUT: 2,
+            },
+            timeout=0.5,
+            dally_timeout=dally_override,
+        ) as client,
+    ):
+        data = client.get_to_memory("x")
+        assert fake.response is not None
+        assert TFTPHelper.get_opcode(fake.response) == proto.OP_ACK
+        assert TFTPHelper.parseACK(fake.response[2:]) == 0
+        assert client.timeout == pytest.approx(expected_timeout)
+        assert client.dally_timeout == pytest.approx(expected_dally)
+        assert client.dally_timeout <= 4.0
+        assert client.negotiated_opts[proto.TFTP_OPTION_TIMEOUT] == expected_timeout
+    # The fake server intentionally aborts after accepting the OACK.
+    assert not data.success
+
+
+def test_client_accepts_requested_oack_option_for_normal_transfer():
+    payload = b"ok"
+    with (
+        FakeOACKServer(
+            {proto.TFTP_OPTION_BLKSIZE: "8"},
+            send_data=TFTPHelper.createDATA(1, payload),
+        ) as fake,
+        TFTPClient(
+            ("127.0.0.1", fake.port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 8},
+            timeout=0.5,
+            dally_timeout=0,
+        ) as client,
+    ):
+        data = client.get_to_memory("x")
+    assert data == payload and data.success
+    assert fake.final_response is not None
+    assert TFTPHelper.get_opcode(fake.final_response) == proto.OP_ACK
+    assert TFTPHelper.parseACK(fake.final_response[2:]) == 1
+
+
+def test_client_prompt_returns_without_dally_when_disabled(server):
+    srv, root = server
+    payload = b"tiny"
+    (root / "tiny.bin").write_bytes(payload)
+    with TFTPClient(("127.0.0.1", srv.port), timeout=0.2, dally_timeout=0) as client:
+        started = time.monotonic()
+        data = client.get_to_memory("tiny.bin")
+        elapsed = time.monotonic() - started
+    assert data == payload and data.success
+    # The default dally would wait twice the 0.2s timeout (0.4s) here.
+    assert elapsed < 0.2
+
+
+def test_cli_passes_dally_timeout(monkeypatch):
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, peer, opts, mode, rfc1350, **kwargs):
+            captured.update(kwargs)
+
+        def serve_forever(self):
+            pass
+
+    monkeypatch.setattr(tftpclient, "TFTPClient", FakeClient)
+    assert tftpclient.main(["--dally-timeout", "0.5"]) == 0
+    assert captured["dally_timeout"] == pytest.approx(0.5)
+    captured.clear()
+    assert tftpclient.main(["--dally-timeout", "0"]) == 0
+    assert captured["dally_timeout"] == 0

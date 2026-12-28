@@ -1058,3 +1058,37 @@ def test_main_reports_non_linux_cleanly(monkeypatch, capsys):
     assert rc == 1
     err = capsys.readouterr().err
     assert "requires Linux" in err
+
+
+def test_manual_unexpired_allocation_survives_request_and_blocks_generation():
+    server = make_server(scope="192.168.1.10-192.168.1.11")
+    server.sock = FakeSocket()
+    expiry = dhcpserver.time.time() + 100
+    server.ips_allocated["192.168.1.10"] = expiry
+    mac = b"\x02\x00\x00\x00\x00\x61"
+    pkt = DhcpPacket(
+        build_dhcp_request(op=1, mac=mac, options=_options(op=1, pxe=True))
+    )
+    assert server.handle_dhcp_request(pkt) is not None
+    assert server.leases["02:00:00:00:00:61"][0] == "192.168.1.11"
+    assert server.ips_allocated["192.168.1.10"] == expiry
+    with pytest.raises(DhcpPoolExhausted):
+        server.generate_free_ip()
+
+
+def test_expired_manual_allocation_is_pruned_on_request():
+    server = make_server(scope="192.168.1.10-192.168.1.12")
+    server.sock = FakeSocket()
+    now = dhcpserver.time.time()
+    server.ips_allocated["192.168.1.10"] = now - 100
+    server.ips_allocated["192.168.1.11"] = now + 100
+    server.ips_allocated["192.168.1.12"] = now + 100
+    mac = b"\x02\x00\x00\x00\x00\x62"
+    pkt = DhcpPacket(
+        build_dhcp_request(op=1, mac=mac, options=_options(op=1, pxe=True))
+    )
+    assert server.handle_dhcp_request(pkt) is not None
+    assert server.leases["02:00:00:00:00:62"][0] == "192.168.1.10"
+    assert server.ips_allocated["192.168.1.10"] == server.leases["02:00:00:00:00:62"][1]
+    assert server.ips_allocated["192.168.1.11"] == now + 100
+    assert server.ips_allocated["192.168.1.12"] == now + 100

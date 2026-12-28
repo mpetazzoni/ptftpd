@@ -1,6 +1,7 @@
 """Tests for the TFTP server (protocol, options, jail, dynamic loader)."""
 
 import io
+import os
 import socket
 import subprocess
 import time
@@ -1075,3 +1076,54 @@ def test_server_lifecycle_and_notification_callbacks(tmp_path):
         thread.join(timeout=2)
         assert not thread.is_alive()
     assert len(tftpserver.l.handlers) == handlers_before
+
+
+def test_binary_open_flags_adds_o_binary_when_available(monkeypatch):
+    base = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    monkeypatch.delattr(tftpserver.os, "O_BINARY", raising=False)
+    assert tftpserver._binary_open_flags(base) == base
+    sentinel = 0x40000000
+    monkeypatch.setattr(tftpserver.os, "O_BINARY", sentinel, raising=False)
+    assert tftpserver._binary_open_flags(base) == base | sentinel
+    read_flags = tftpserver._binary_open_flags(os.O_RDONLY)
+    assert read_flags & sentinel
+
+
+def test_wrq_dally_only_reacks_matching_final_data_once(running_server, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    srv = running_server(root, retransmit_timeout=1.0)
+
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createWRQ("dally.bin", "octet", {}))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ACK
+        assert TFTPHelper.parseACK(data[2:]) == 0
+
+        final_data = TFTPHelper.createDATA(1, b"hello")
+        peer.send(final_data)
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ACK
+        assert TFTPHelper.parseACK(data[2:]) == 1
+
+        client_addr = peer.sock.getsockname()
+        assert wait_until(lambda: client_addr in srv.dally_registry)
+        dally = srv.dally_registry[client_addr]
+        dally_until = dally.dally_until
+
+        # A retransmitted copy of the final DATA block is re-ACKed without
+        # extending the dally window.
+        peer.send(final_data)
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ACK
+        assert TFTPHelper.parseACK(data[2:]) == 1
+        assert srv.dally_registry[client_addr].dally_until == dally_until
+
+        # A different block number is not acknowledged.
+        peer.send(TFTPHelper.createDATA(2, b"bad"))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ERROR
+        code, _msg = TFTPHelper.parseERROR(data[2:])
+        assert code == proto.ERROR_UNKNOWN_ID
+        assert srv.dally_registry[client_addr].dally_until == dally_until

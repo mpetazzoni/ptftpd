@@ -73,7 +73,9 @@ TFTP client
 Defaults are octet mode, 1400-byte blocks, window size 8 (capped at 64) and
 port 69. Use ``-m``, ``-b``, ``-w``, ``-p`` and ``-r`` to change them, or the
 interactive ``mode``, ``blksize`` and ``windowsize`` commands. Use ``get -f``
-to overwrite a local file.
+to overwrite a local file. After a completed download the client waits briefly
+(default: twice the negotiated timeout) to re-ACK a retransmitted final DATA
+block; use ``--dally-timeout SECONDS`` to override this (0 disables it).
 
 DHCP and BOOTP
 --------------

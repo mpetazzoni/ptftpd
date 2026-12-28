@@ -245,7 +245,9 @@ class TFTPClient:
             retries (int): number of retransmission attempts.
             dally_timeout (float): how long to stay up after a completed
                 download to re-ACK a retransmitted final DATA block.  Defaults
-                to the retransmit timeout.
+                to twice the (negotiated) retransmit timeout; set to 0 to
+                return immediately.  An explicit override is kept unchanged
+                by OACK timeout negotiation.
             verbose (bool): print progress messages (used by the CLI).
         """
 
@@ -273,6 +275,7 @@ class TFTPClient:
         self.sock = None
         self._peer_ip = None
         self._last_request = None
+        self._requested_opts = {}
         self._retries_used = 0
         self.negotiated_opts = {}
         self._notification_callbacks = notification_callbacks
@@ -629,9 +632,13 @@ class TFTPClient:
         if not peer_state:
             return proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID)
 
-        if any(opt not in proto.TFTP_OPTIONS for opt in opts):
+        if any(
+            opt not in proto.TFTP_OPTIONS or opt not in self._requested_opts
+            for opt in opts
+        ):
             self._set_error(
-                "Unsupported option in OACK.", proto.ERROR_OPTION_NEGOCIATION
+                "Unsupported or unrequested option in OACK.",
+                proto.ERROR_OPTION_NEGOCIATION,
             )
             peer_state.state = state.STATE_ERROR
             peer_state.error = proto.ERROR_OPTION_NEGOCIATION
@@ -645,6 +652,30 @@ class TFTPClient:
             peer_state.state = state.STATE_ERROR
             peer_state.error = proto.ERROR_OPTION_NEGOCIATION
             return proto.TFTPHelper.createERROR(proto.ERROR_OPTION_NEGOCIATION)
+
+        if proto.TFTP_OPTION_TIMEOUT in parsed:
+            try:
+                requested_timeout = int(self._requested_opts[proto.TFTP_OPTION_TIMEOUT])
+            except (KeyError, TypeError, ValueError):
+                requested_timeout = None
+            if not (
+                requested_timeout is not None
+                and proto.TFTP_TIMEOUT_MIN
+                <= requested_timeout
+                <= proto.TFTP_TIMEOUT_MAX
+            ):
+                self._set_error(
+                    "Invalid timeout option negotiation.",
+                    proto.ERROR_OPTION_NEGOCIATION,
+                )
+                peer_state.state = state.STATE_ERROR
+                peer_state.error = proto.ERROR_OPTION_NEGOCIATION
+                return proto.TFTPHelper.createERROR(proto.ERROR_OPTION_NEGOCIATION)
+            # Never let the server inflate the timeout/dally beyond what the
+            # client requested.
+            parsed[proto.TFTP_OPTION_TIMEOUT] = min(
+                parsed[proto.TFTP_OPTION_TIMEOUT], requested_timeout
+            )
 
         parsed[proto.TFTP_OPTION_WINDOWSIZE] = min(
             parsed[proto.TFTP_OPTION_WINDOWSIZE], proto.TFTP_WINDOWSIZE_CAP
@@ -780,6 +811,7 @@ class TFTPClient:
         peer_state.state = state.STATE_RECV
 
         opts = self._request_opts(proto.OP_RRQ)
+        self._requested_opts = dict(opts)
         request = proto.TFTPHelper.createRRQ(remote, self.transfer_mode, opts)
         start = time.monotonic()
         self._run_transfer(peer_state, request)
@@ -912,6 +944,7 @@ class TFTPClient:
         peer_state.state = state.STATE_SEND
 
         opts = self._request_opts(proto.OP_WRQ, size=size)
+        self._requested_opts = dict(opts)
         request = proto.TFTPHelper.createWRQ(remote, self.transfer_mode, opts)
         start = time.monotonic()
         self._run_transfer(peer_state, request)
@@ -1249,6 +1282,8 @@ def usage():
         f"                         Must be between {proto.TFTP_WINDOWSIZE_MIN} and "
         f"{proto.TFTP_WINDOWSIZE_MAX}"
     )
+    print("        --dally-timeout <s>  Post-download re-ACK wait in seconds")
+    print("                         (default: twice negotiated timeout; 0 disables)")
     print()
     print("To disable the use of TFTP extensions:")
     print(
@@ -1306,6 +1341,16 @@ def build_arg_parser():
         help=f"Set streaming window size (default: {proto.TFTP_LAN_WINDOW_SIZE})",
     )
     parser.add_argument(
+        "--dally-timeout",
+        type=float,
+        default=None,
+        metavar="<seconds>",
+        help=(
+            "Seconds to stay up after a download to re-ACK a retransmitted "
+            "final DATA block (default: twice negotiated timeout; 0 disables)"
+        ),
+    )
+    parser.add_argument(
         "-r",
         "--rfc1350",
         action="store_true",
@@ -1343,9 +1388,17 @@ def main(argv=None):
             )
             return 2
         exts[proto.TFTP_OPTION_WINDOWSIZE] = options.windowsize
+    if options.dally_timeout is not None and not options.dally_timeout >= 0:
+        print("Dally timeout must be 0 or greater")
+        return 2
 
     client_obj = TFTPClient(
-        (options.host, options.port), exts, options.mode, options.rfc1350, verbose=True
+        (options.host, options.port),
+        exts,
+        options.mode,
+        options.rfc1350,
+        dally_timeout=options.dally_timeout,
+        verbose=True,
     )
     client_obj.serve_forever()
     print("Goodbye.")

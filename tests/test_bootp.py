@@ -443,3 +443,42 @@ def test_bootp_main_passes_options_to_server(monkeypatch):
         "tftp_server": "192.168.1.2",
         "served": True,
     }
+
+
+def test_manual_unexpired_allocation_survives_request_and_blocks_generation():
+    server = make_server(ip="192.168.1.1", netmask="255.255.255.248")
+    server.sock = FakeSocket()
+    now = bootpserver.time.time()
+    expiry = now + 100
+    for ip in ("192.168.1.2", "192.168.1.3", "192.168.1.4", "192.168.1.5"):
+        server.ips_allocated[ip] = expiry
+    mac = b"\x02\x00\x00\x00\x00\x61"
+    reply = server.handle_bootp_request(BootpPacket(build_bootp_request(mac=mac)))
+    assert reply is not None
+    offered = str(
+        ipaddress.IPv4Address(struct.unpack("!4s", reply[14 + 20 + 8 + 16 :][:4])[0])
+    )
+    assert offered == "192.168.1.6"
+    for ip in ("192.168.1.2", "192.168.1.3", "192.168.1.4", "192.168.1.5"):
+        assert server.ips_allocated[ip] == expiry
+    with pytest.raises(BootpPoolExhausted):
+        server.generate_free_ip()
+
+
+def test_expired_manual_allocation_is_pruned_on_request():
+    server = make_server(ip="192.168.1.1", netmask="255.255.255.248")
+    server.sock = FakeSocket()
+    now = bootpserver.time.time()
+    server.ips_allocated["192.168.1.2"] = now - 100
+    for ip in ("192.168.1.3", "192.168.1.4", "192.168.1.5", "192.168.1.6"):
+        server.ips_allocated[ip] = now + 100
+    mac = b"\x02\x00\x00\x00\x00\x62"
+    reply = server.handle_bootp_request(BootpPacket(build_bootp_request(mac=mac)))
+    assert reply is not None
+    offered = str(
+        ipaddress.IPv4Address(struct.unpack("!4s", reply[14 + 20 + 8 + 16 :][:4])[0])
+    )
+    assert offered == "192.168.1.2"
+    for ip in ("192.168.1.3", "192.168.1.4", "192.168.1.5", "192.168.1.6"):
+        assert server.ips_allocated[ip] == now + 100
+    assert server.ips_allocated["192.168.1.2"] == server.leases["02:00:00:00:00:62"][1]
