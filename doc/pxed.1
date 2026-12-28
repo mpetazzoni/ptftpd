@@ -36,13 +36,19 @@ Forces the TFTP server to run in strict RFC1350 mode. Disables all TFTP
 extensions from RFC2347, RFC2348, RFC2349 and RFC7440.
 .TP
 .RB \-g " ROUTER", " " \-\-gateway= "ROUTER"
-Specify the IP address of the default gateway for the DHCP clients.
+Specify the IP address of the default gateway for the DHCP clients (by
+default, the IP address of the PXE server).
+.TP
+.RB \-t " TFTP_SERVER", " " \-\-tftp-server= "TFTP_SERVER"
+Specify the IP address of the TFTP server, if not running on the same machine
+as this PXE server.
 .TP
 .RB \-s " START\-END", " " \-\-scope= "START\-END"
 Restrict the pool of addresses offered to clients to the inclusive range
 .IR START \- END
 (for example 192.168.1.100\-192.168.1.199). Addresses in the range must be
-on the same subnet as the listening interface.
+on the same subnet as the listening interface and cannot include the network
+address, the broadcast address or the server's own address.
 .TP
 \-a, \-\-answer-all-dhcp-requests
 Answer all DHCP requests instead of only PXE client requests.
@@ -52,9 +58,10 @@ Provide the given DNS server address to DHCP clients. The option may be
 repeated up to three times.
 .TP
 \-\-accept-known-clients
-Only answer DHCP requests from clients whose MAC address is already known to
-the server. Leases are tracked per client MAC address, so a known client is
-offered the same address for the life of its lease.
+Also answer non-PXE DHCP requests from clients whose MAC address was
+previously seen making a PXE request.
+Leases are tracked per client MAC address, so a client is offered the same
+address for the life of its lease.
 .TP
 \-v, \-\-verbose
 Be verbose. Output information messages.

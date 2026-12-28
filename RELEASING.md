@@ -6,8 +6,12 @@ release tag from `ptftplib/version.py`, checks that the tag matches, runs the
 tests and package checks, builds the wheel and source distribution, and uploads
 them with PyPI provenance attestations.
 
-The repository's default branch is `main`. All release work happens on `main`
-after the release pull request is merged.
+The CI and integration workflows are configured for the `main` branch, and
+all release work happens on `main` after the release pull request is merged.
+The repository's default branch is currently `master`; rename it to `main`
+(and update local clones/remotes) before the first release so the workflows
+run on pushes to the default branch. No GitHub remote settings are assumed to
+have been changed yet.
 
 ## Release preconditions
 

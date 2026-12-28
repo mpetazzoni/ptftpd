@@ -11,7 +11,7 @@ implementation.
 Run them with:
 
 ```console
-$ uv run --with pytest pytest -q tests/integration
+$ uv run --frozen pytest -q tests/integration
 ```
 
 or with any Python 3.11+ environment that has `pytest` (the CLIs are invoked
@@ -81,7 +81,3 @@ What the container tests cover:
 
 The container-only tests also run as part of the image's default pytest
 invocation, alongside the host-level tests.
-
-Note: the DHCP/BOOTP/PXE tests expect the 2.0 server options (`--scope`,
-`--accept-known-clients`) and the TFTP core changes; they require those
-branches to be merged before the container workflow is green.

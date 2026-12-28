@@ -12,7 +12,8 @@ conjunction with
 .BR ptftpd "(1)"
 from the pTFTPd tool suite. It listens on the given network interface for
 DHCP requests and serves IP addresses from the same subnet as the network
-segment it is listening to.
+segment it is listening to, optionally restricted to the range given with
+.BR \-s .
 .PP
 .B dhcpd
 also indicates to the DHCP clients which file they should use to boot (the PXE
@@ -48,7 +49,8 @@ Specify the IP address of the default gateway for the DHCP clients.
 Restrict the pool of addresses offered to clients to the inclusive range
 .IR START \- END
 (for example 192.168.1.100\-192.168.1.199). Addresses in the range must be
-on the same subnet as the listening interface.
+on the same subnet as the listening interface and cannot include the network
+address, the broadcast address or the server's own address.
 .TP
 \-a, \-\-answer-all-dhcp-requests
 Answer all DHCP requests instead of only PXE client requests.
@@ -58,13 +60,18 @@ Provide the given DNS server address to DHCP clients. The option may be
 repeated up to three times.
 .TP
 \-\-accept-known-clients
-Only answer DHCP requests from clients whose MAC address is already known to
-the server. Leases are tracked per client MAC address, so a known client is
-offered the same address for the life of its lease.
+Also answer non-PXE DHCP requests from clients whose MAC address was
+previously seen making a PXE request.
+Leases are tracked per client MAC address, so a client is offered the same
+address for the life of its lease.
 .TP
 \-v, \-\-verbose
 Be verbose.
 Output information messages.
+.TP
+\-D, \-\-debug
+Be even more verbose.
+Output debugging information.
 .SH SEE ALSO
 bootpd(1), ptftpd(1), pxed(1)
 .SH AUTHORS

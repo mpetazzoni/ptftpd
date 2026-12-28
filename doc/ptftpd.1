@@ -15,9 +15,14 @@ the exception of the timeout option only.
 .B ptftpd
 serves the given TFTP root directory to clients connecting to its listening
 port on the given network interface (the port defaults to the standard TFTP
-port UDP 69). It supports reads (RRQ) and writes (WRQ) in both netascii and
-octet mode and obviously complies to whatever directory and file permissions
-in the given TFTP root.
+port UDP 69). The interface may be a network interface name, an IPv4 address,
+a resolvable hostname, or
+.B *
+or
+.B any
+to bind all interfaces. It supports reads (RRQ) and writes (WRQ) in both
+netascii and octet mode and obviously complies to whatever directory and file
+permissions in the given TFTP root.
 .PP
 .B ptftpd
 is able to serve files of arbitrary size using the packet number wraparound
@@ -31,8 +36,8 @@ option (strict RFC1350 compliance operation).
 also treats the TFTP root as a jail, and will make sure no operation is
 attempted to access files outside the TFTP root directory.
 .SH OPTIONS
-The options may be given in any order, but the network interface and the TFTP
-server's root directory must be specified last on the command line.
+Options may be given in any order around the positional arguments: the
+network interface and the TFTP server's root directory.
 .br
 .TP 15
 \-h, \-\-help
@@ -51,7 +56,7 @@ packet number to 0 when it reaches the maximum packet number 65536).
 .RB \-p " PORT", " " \-\-port= "PORT"
 Set the port
 .B ptftpd
-listens for TFTP requests on.
+listens for TFTP requests on (defaults to UDP 69).
 .TP
 \-v, \-\-verbose
 Be verbose. Output information messages.
