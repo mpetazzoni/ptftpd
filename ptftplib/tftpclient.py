@@ -225,7 +225,7 @@ class TFTPClient:
         notification_callbacks=None,
         timeout=None,
         retries=5,
-        dally_timeout=None,
+        dally_timeout=0.0,
         verbose=False,
     ):
         """
@@ -246,9 +246,9 @@ class TFTPClient:
             retries (int): number of retransmission attempts.
             dally_timeout (float): how long to stay up after a completed
                 download to re-ACK a retransmitted final DATA block.  Defaults
-                to twice the (negotiated) retransmit timeout; set to 0 to
-                return immediately.  An explicit override is kept unchanged
-                by OACK timeout negotiation.
+                to 0 (disabled, return immediately); set to a positive number
+                of seconds for lossy links.  Not inflated by OACK timeout
+                negotiation.
             verbose (bool): print progress messages (used by the CLI).
         """
 
@@ -264,14 +264,7 @@ class TFTPClient:
         self.timeout = float(
             timeout if timeout is not None else state.STATE_RETRANSMIT_TIMEOUT
         )
-        self._dally_timeout_override = (
-            None if dally_timeout is None else float(dally_timeout)
-        )
-        self.dally_timeout = (
-            self.timeout * 2.0
-            if self._dally_timeout_override is None
-            else self._dally_timeout_override
-        )
+        self.dally_timeout = 0.0 if dally_timeout is None else float(dally_timeout)
         self.retries = int(retries)
         self.sock = None
         self._peer_ip = None
@@ -681,8 +674,6 @@ class TFTPClient:
         if proto.TFTP_OPTION_TIMEOUT in parsed:
             try:
                 self.timeout = max(0.01, float(parsed[proto.TFTP_OPTION_TIMEOUT]))
-                if self._dally_timeout_override is None:
-                    self.dally_timeout = self.timeout * 2.0
                 if self.sock is not None:
                     self.sock.settimeout(self.timeout)
             except (TypeError, ValueError, OSError):
@@ -1278,7 +1269,7 @@ def usage():
         f"{proto.TFTP_WINDOWSIZE_MAX}"
     )
     print("        --dally-timeout <s>  Post-download re-ACK wait in seconds")
-    print("                         (default: twice negotiated timeout; 0 disables)")
+    print("                         (default: 0, disabled; enable for lossy links)")
     print()
     print("To disable the use of TFTP extensions:")
     print(
@@ -1342,7 +1333,7 @@ def build_arg_parser():
         metavar="<seconds>",
         help=(
             "Seconds to stay up after a download to re-ACK a retransmitted "
-            "final DATA block (default: twice negotiated timeout; 0 disables)"
+            "final DATA block (default: 0, disabled; enable for lossy links)"
         ),
     )
     parser.add_argument(

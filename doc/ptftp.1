@@ -42,8 +42,8 @@ Streaming window size in packets (default: 8; capped at 64).
 .TP
 .B \-\-dally-timeout=SECONDS
 Keep listening after a completed download to re-ACK a retransmitted final
-DATA block (default: twice the negotiated timeout). Use 0 to return to the
-prompt immediately.
+DATA block (default: 0, disabled, return immediately). Set to a positive value
+on lossy links.
 .SH COMMANDS
 .TP 12
 ?, help
@@ -65,10 +65,10 @@ Show or set the window size (capped at 64).
 Download
 .IR filename .
 Use \-f to overwrite an existing local file. Downloads use a temporary file
-that is moved into place only on success. After completion the client waits
-briefly (see
-.BR \-\-dally-timeout )
-before returning to the prompt.
+that is moved into place only on success. By default the client returns
+immediately after sending the final ACK; set
+.BR \-\-dally-timeout
+to a positive duration on lossy links.
 .TP
 .RB p, " " put " filename"
 Upload

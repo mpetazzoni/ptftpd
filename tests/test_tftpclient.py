@@ -452,7 +452,9 @@ def test_client_ignores_packets_from_wrong_tid():
 
 def test_client_dally_timeout_default_and_override():
     default = TFTPClient(("127.0.0.1", 69), timeout=0.25)
-    assert default.dally_timeout == pytest.approx(0.5)
+    assert default.dally_timeout == 0.0
+    explicit_none = TFTPClient(("127.0.0.1", 69), timeout=0.25, dally_timeout=None)
+    assert explicit_none.dally_timeout == 0.0
     overridden = TFTPClient(("127.0.0.1", 69), timeout=0.25, dally_timeout=0.05)
     assert overridden.dally_timeout == pytest.approx(0.05)
 
@@ -677,7 +679,7 @@ def test_client_rejects_unrequested_oack_timeout_without_waiting():
         data = client.get_to_memory("x")
         elapsed = time.monotonic() - started
         assert client.timeout == pytest.approx(0.5)
-        assert client.dally_timeout == pytest.approx(1.0)
+        assert client.dally_timeout == 0.0
         assert proto.TFTP_OPTION_TIMEOUT not in client.negotiated_opts
         assert proto.TFTP_OPTION_TIMEOUT not in client.PTFTP_STATE.opts
     assert not data.success
@@ -721,8 +723,8 @@ def test_client_rejects_unrequested_oack_options(oack_opts, client_kwargs):
 @pytest.mark.parametrize(
     "server_timeout,expected_timeout,dally_override,expected_dally",
     [
-        (5, 2.0, None, 4.0),
-        (1, 1.0, None, 2.0),
+        (5, 2.0, None, 0.0),
+        (1, 1.0, None, 0.0),
         (5, 2.0, 0.25, 0.25),
     ],
 )
@@ -747,7 +749,6 @@ def test_client_clamps_requested_oack_timeout_and_keeps_dally_bounded(
         assert TFTPHelper.parseACK(fake.response[2:]) == 0
         assert client.timeout == pytest.approx(expected_timeout)
         assert client.dally_timeout == pytest.approx(expected_dally)
-        assert client.dally_timeout <= 4.0
         assert client.negotiated_opts[proto.TFTP_OPTION_TIMEOUT] == expected_timeout
     # The fake server intentionally aborts after accepting the OACK.
     assert not data.success
@@ -774,17 +775,19 @@ def test_client_accepts_requested_oack_option_for_normal_transfer():
     assert TFTPHelper.parseACK(fake.final_response[2:]) == 1
 
 
-def test_client_prompt_returns_without_dally_when_disabled(server):
+def test_client_prompt_returns_without_dally_by_default(server):
     srv, root = server
     payload = b"tiny"
     (root / "tiny.bin").write_bytes(payload)
-    with TFTPClient(("127.0.0.1", srv.port), timeout=0.2, dally_timeout=0) as client:
+    # Default dally_timeout is 0, so a 1.0s retransmit timeout does not add a
+    # 2s post-download stall and result.elapsed reflects the transfer itself.
+    with TFTPClient(("127.0.0.1", srv.port), timeout=1.0) as client:
         started = time.monotonic()
         data = client.get_to_memory("tiny.bin")
         elapsed = time.monotonic() - started
     assert data == payload and data.success
-    # The default dally would wait twice the 0.2s timeout (0.4s) here.
-    assert elapsed < 0.2
+    assert elapsed < 0.3
+    assert data.result.elapsed < 0.3
 
 
 def test_cli_passes_dally_timeout(monkeypatch):
