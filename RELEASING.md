@@ -4,9 +4,8 @@
 it checks out the release tag, verifies it matches `ptftplib/version.py`, runs
 tests and package checks, and uploads the wheel/sdist with provenance.
 
-The workflows target `main`. The default branch is currently `master`; rename
-it to `main` (and update clones/remotes) before the first release so push
-triggers run. All release work happens on `main`.
+The workflows target `main`, the repository's default branch. All release work
+happens on `main`.
 
 ## Preconditions
 
