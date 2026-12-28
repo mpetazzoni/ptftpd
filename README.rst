@@ -1,101 +1,184 @@
 pTFTPd - A pure-Python TFTP tool suite
 ======================================
 
-pTFTPd is a collection of tools related to TFTP. It includes a TFTP
-server, a TFTP client, and a complete PXE solution based on this TFTP
-server and a micro-DHCP or BOOTP server. All these tools are written in
-Python and designed to be fast, RFC compliant and easy to use.
-
-Available tools include:
-
--  ``bootpd``: a BOOTP server (RFC951 and RFC1497 compliant)
--  ``dhcpd``: a simple, stripped-down DHCP server.
--  ``ptftpd``: the TFTP server (RFC1350, 2347, 2348, 2349 and 7440 compliant)
--  ``pxed``: a one-call PXE server using dhcpd and ptftpd.
--  ``ptftp``: a simple TFTP client (RFC1350, 2347, 2348, 2349 and 7440
-   compliant and capable)
-
-They all support the ``--help`` option to present the usage summary to
-the user.
-
-All tools also understand the ``--rfc1350`` option, which forces them in
-basic TFTP RFC1350 compliance mode, disabling all TFTP extensions for
-increased compatibility would you encouter any problem with your target
-system.
+pTFTPd is a pure-Python TFTP and network boot suite: a TFTP server and client,
+a BOOTP server, a minimal DHCP server and a combined PXE server. Python 3.11+
+is required.
 
 Installation
 ------------
 
-pTFTPd is available on PyPI as the ``ptftpd`` distribution.
+Install from PyPI:
 
-.. code::
+.. code:: console
 
     $ pip install ptftpd
 
-This will install the ``ptftplib`` Python package, as well as the scripts
-listed above.
+This provides the ``ptftplib`` package and the ``ptftpd``, ``ptftp``,
+``dhcpd``, ``bootpd`` and ``pxed`` commands.
 
-If you use the pTFTPd tool suite outside of a standard distribution
-installation, you may need to specify the Python module search path with
-``PYTHONPATH`` before executing the binaries:
+From a checkout:
 
-.. code::
+.. code:: console
 
-    $ export PYTHONPATH=`pwd`
-    $ bin/ptftp
-    Connected to localhost:69.
+    $ git clone https://github.com/mpetazzoni/ptftpd.git
+    $ cd ptftpd
+    $ uv sync
 
-    tftp>
+The ``bin/`` scripts also run from a checkout with ``PYTHONPATH=$PWD``.
 
-TFTP server and client
-----------------------
+Tools
+-----
 
-The TFTP server, pTFTPd, fully supports the TFTP specification as
-defined in RFC1350. It also supports the TFTP Option Extension protocol
-(per RFC2347), the block size option as defined in RFC2348 and the
-transfer size option from RFC2349.
+- ``ptftpd``: TFTP server (RFC 1350/2347/2348/2349/7440).
+- ``ptftp``: interactive TFTP client (same RFCs).
+- ``dhcpd``: minimal PXE DHCP server with scopes and MAC-based leases.
+- ``bootpd``: minimal BOOTP server (RFC 951/1497).
+- ``pxed``: DHCP and TFTP combined for PXE boot.
 
-For help on how to use pTFTPd, type:
+Every tool supports ``--help``. ``dhcpd``, ``bootpd`` and ``pxed`` need Linux
+(raw sockets and interface ioctls); ``ptftpd`` and ``ptftp`` are portable.
 
-.. code::
+RFC 1350 mode
+-------------
 
-    $ ptftpd --help
+Transfers support RFC 2349 timeout and transfer size options, RFC 7440
+windowing (negotiated windows are capped at 64 packets), and 16-bit block
+number wraparound for files of any size. Pass ``--rfc1350`` to ``ptftpd`` or
+``ptftp`` to disable TFTP option extensions; 16-bit block number wraparound
+still applies.
 
-The port used can be changed using the ``-p`` option. The root path is
-given as a simple argument. For example, to serve ``/var/lib/tftp`` on
-port 6969 through the eth0 network interface:
+TFTP server
+-----------
 
-.. code::
+.. code:: console
 
-    $ ptftpd -p 6969 eth0 /var/lib/tftp
+    $ sudo ptftpd -p 69 eth0 /var/lib/tftp
 
-The TFTP client is an interactive client, just launch it and type
-``help`` to see the available commands:
+The interface may be a name, IPv4 address or resolvable hostname; ``*``/``any``
+binds all interfaces. The port defaults to 69; ``-v``/``-D`` increase logging
+and ``-r`` enables strict RFC 1350 mode. The root directory is a jail and
+requests escaping it are refused.
 
-.. code::
+TFTP client
+-----------
 
-    $ ptftp
-    tftp> help
-    ...
+.. code:: console
 
-PXE solution
-------------
+    $ ptftp -h 192.168.1.1
+    tftp> get remote.bin
+    tftp> put local.bin
+    tftp> quit
 
-The PXE system is also very easy to use. It takes three arguments: the
-network interface to listen on, the TFTP root path from which to serve
-files, and the PXE boot filename. It will automatically start a TFTP
-server and a DHCP server to serve hosts on the given interface. See
-``--help`` for more details:
+Defaults are octet mode, 1400-byte blocks, window size 8 (capped at 64) and
+port 69. Use ``-m``, ``-b``, ``-w``, ``-p`` and ``-r`` to change them, or the
+interactive ``mode``, ``blksize`` and ``windowsize`` commands. Use ``get -f``
+to overwrite a local file.
 
-.. code::
+DHCP and BOOTP
+--------------
 
-    $ pxed --help
+.. code:: console
 
-Mechanics for using ``pxed.py`` with the BOOTP server are not yet in
-place, but such a solution can easily be constructed manually by
-starting the BOOTP server and the TFTP server manually:
+    $ sudo dhcpd -s 192.168.1.100-192.168.1.199 -t 192.168.1.1 \
+        -n 192.168.1.1 eth0 pxelinux.0
 
-.. code::
+``dhcpd`` answers PXE clients by default; ``-a`` answers all DHCP requests.
+``-s START-END`` restricts the subnet pool to an inclusive valid range.
+``-n`` (up to three times) sets DNS servers, ``-t`` the TFTP server and ``-g``
+the gateway. ``-v`` and ``-D`` control logging.
 
-    $ bootpd <interface> <PXE boot file> &
-    $ ptftpd <interface>
+Leases expire automatically and are tracked per MAC address. ``dhcpd`` ignores
+requests naming another server identifier and NAKs DHCPREQUESTs for
+unavailable or out-of-scope addresses; ``bootpd`` reuses MAC-based allocations
+while active. With ``--accept-known-clients``, non-PXE requests from MACs
+previously seen making a PXE request are also answered. IPv4 options for
+``-t``, ``-g`` and ``-n`` are validated at startup; ``bootpd`` accepts ``-t``,
+``-g``, ``-v`` and ``-D``.
+
+PXE quick start
+---------------
+
+.. code:: console
+
+    $ sudo pxed -s 192.168.1.100-192.168.1.199 eth0 /srv/tftp pxelinux.0
+
+``pxed`` runs DHCP and TFTP together. It accepts the same ``-g``, ``-t``,
+``-a``, ``-n``, ``-s``, ``--accept-known-clients`` and ``-v``/``-D`` options
+as ``dhcpd``, plus ``-r`` for strict RFC 1350 TFTP. The PXE client obtains the
+boot filename and TFTP server over DHCP, then fetches the file over TFTP;
+``--accept-known-clients`` lets the booted installer obtain a lease with the
+same MAC.
+
+Library API
+-----------
+
+.. code:: python
+
+    from ptftplib import TFTPServer
+
+    def dynamic_file_handler(filename):
+        if filename == "boot/ipxe.efi":
+            return b"...file bytes..."
+        return None  # not found
+
+    server = TFTPServer(
+        "eth0", "/var/lib/tftp", port=6969,
+        dynamic_file_handler=dynamic_file_handler,
+        allow_overwrite=True,
+    )
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
+A handler may return bytes, a readable file object or a ``(source, size)``
+tuple; ``None`` means not found. Use ``server.start()``/``server.stop()`` for
+a background thread. With ``allow_overwrite=True``, uploads go to a temporary
+file and atomically replace the target only after completion; failed or aborted
+uploads preserve the existing file.
+
+.. code:: python
+
+    from ptftplib import TFTPClient
+
+    with TFTPClient(("192.168.1.1", 69), mode="octet") as client:
+        result = client.get_file("remote.bin", "local.bin", overwrite=True)
+        assert result.success
+
+        data = client.get_to_memory("config.txt")
+        assert data == b"...file bytes..."
+
+        assert client.put_from_memory(b"hello", "remote.txt").success
+        assert client.put_file("local.bin", "copy.bin").success
+
+The transfer methods return ``TransferResult`` (the memory helpers return
+``TransferBytes`` with ``.result``). Caller-provided file objects are not
+closed. Pass ``raise_on_error=True`` to memory helpers to raise
+``TFTPTransferError``.
+
+Development and testing
+-----------------------
+
+.. code:: console
+
+    $ uv sync
+    $ uv run --frozen pytest -q
+    $ uv run --frozen pre-commit run --all-files
+    $ uv build
+    $ uv run --frozen twine check dist/*
+
+Host integration tests run in the same pytest suite, or alone with
+``uv run --frozen pytest -q tests/integration``. The Linux-only container
+suite runs with ``bash tests/integration/run_container_tests.sh`` (requires
+Docker or Colima). See ``tests/integration/README.md``, ``RELEASING.md``,
+``CHANGELOG.rst`` and ``doc/``.
+
+License
+-------
+
+GPL-3.0-or-later. See ``COPYING``.
+
+- `Source and issues <https://github.com/mpetazzoni/ptftpd>`_
+- `PyPI <https://pypi.org/project/ptftpd/>`_
+- `GNU GPLv3 <https://www.gnu.org/licenses/gpl-3.0.html>`_

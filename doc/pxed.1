@@ -1,48 +1,59 @@
-.TH PXED 1 "2009 Jul 21"
+.TH PXED 1 "2026 Dec 28"
 .SH NAME
-pxed \- A complete PXE boot solution.
+pxed \- Combined PXE DHCP and TFTP server
 .SH SYNOPSIS
-.br
 .B pxed
 [options] <iface> <TFTP root> <PXE boot filename>
 .SH DESCRIPTION
 .B pxed
-is a complete, pure-Python PXE solution to boot PXE clients with DHCP and TFTP.
-It is a simple wrapper around the
-.BR dhcpd "(1)"
+runs
+.BR dhcpd "(1)
 and
-.BR ptftpd "(1)"
-servers from the Python TFTP tool suite.
-.PP
-Options and arguments for
-.B pxed
-are very similar to
-.BR dhcpd "(1)"
-with the addition of the TFTP root which is passed to the TFTP server thread running
-.BR ptftpd "(1)."
+.BR ptftpd "(1)
+together for PXE booting. It accepts the DHCP options plus the TFTP root
+directory and boot filename; DHCP NAK/server-id handling matches
+.BR dhcpd "(1),"
+and IPv4 options are validated at startup. It uses Linux raw sockets and
+interface ioctls and runs on Linux only.
 .SH OPTIONS
 .TP 15
 \-h, \-\-help
-Display
-.B pxed
-help, options and usage.
+Show help and usage.
 .TP
 \-r, \-\-rfc1350
-Forces the TFTP server to run in strict RFC1350 mode. Disables all TFTP
-extensions from RFC2347, RFC2348 and RFC2349.
+Strict RFC 1350 mode for the TFTP server.
 .TP
 .RB \-g " ROUTER", " " \-\-gateway= "ROUTER"
-Specify the IP address of the default gateway for the BOOTP clients.
+Default gateway (default: PXE server IP).
+.TP
+.RB \-t " TFTP_SERVER", " " \-\-tftp-server= "TFTP_SERVER"
+TFTP server IP address, if not this machine.
+.TP
+.RB \-s " START\-END", " " \-\-scope= "START\-END"
+Restrict the address pool to the inclusive range
+.IR START \- END
+(e.g. 192.168.1.100\-192.168.1.199) on the interface subnet, excluding
+network, broadcast and the server address.
+.TP
+\-a, \-\-answer-all-dhcp-requests
+Answer all DHCP requests, not just PXE requests.
+.TP
+.RB \-n " NAME_SERVER", " " \-\-name-servers= "NAME_SERVER"
+DNS server address to provide; repeat up to three times.
+.TP
+\-\-accept-known-clients
+Also answer non-PXE DHCP requests from MACs previously seen making a PXE
+request.
 .TP
 \-v, \-\-verbose
-Be verbose. Output information messages.
+Output information messages.
 .TP
 \-D, \-\-debug
-Be even more verbose. Output debugging information.
+Output debugging information.
 .SH SEE ALSO
-dhcpd(1), ptftpd(1)
+dhcpd(1), bootpd(1), ptftpd(1)
 .SH AUTHORS
 .B pxed
-was contributed David Anderson <dave@natulte.net>, and is maintained by Maxime
-Petazzoni <maxime.petazzoni@bulix.org>. See the AUTHORS file for more
+was contributed by David Anderson <dave@natulte.net> and is maintained by
+Maxime Petazzoni <maxime.petazzoni@bulix.org>. See the AUTHORS file for more
 information.

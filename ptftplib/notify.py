@@ -1,4 +1,3 @@
-# coding=utf-8
 # Author:     Maxime Petazzoni
 #             maxime.petazzoni@bulix.org
 #
@@ -37,9 +36,9 @@ TRANSFER_COMPLETED = 2
 TRANSFER_FAILED = 3
 
 _STATE_NAMES = {
-        TRANSFER_STARTED: 'STARTED',
-        TRANSFER_COMPLETED: 'COMPLETED',
-        TRANSFER_FAILED: 'FAILED',
+    TRANSFER_STARTED: "STARTED",
+    TRANSFER_COMPLETED: "COMPLETED",
+    TRANSFER_FAILED: "FAILED",
 }
 
 
@@ -52,7 +51,9 @@ class NullEngine(logging.Handler):
 
     @staticmethod
     def install(logger):
-        logger.addHandler(NullEngine())
+        handler = NullEngine()
+        logger.addHandler(handler)
+        return handler
 
 
 class StreamEngine(logging.StreamHandler):
@@ -77,10 +78,10 @@ class StreamEngine(logging.StreamHandler):
         self.setLevel(loglevel)
 
     @staticmethod
-    def install(logger, stream=sys.stderr, loglevel=logging.WARNING,
-                fmt='%(message)s'):
+    def install(logger, stream=sys.stderr, loglevel=logging.WARNING, fmt="%(message)s"):
         handler = StreamEngine(stream, loglevel, fmt)
         logger.addHandler(handler)
+        return handler
 
 
 class DetailFilter(logging.Filter):
@@ -90,7 +91,7 @@ class DetailFilter(logging.Filter):
 
     def filter(self, record):
         r = record.__dict__
-        return all(['host' in r, 'port' in r, 'file' in r, 'state' in r])
+        return all(["host" in r, "port" in r, "file" in r, "state" in r])
 
 
 class DetailledStreamEngine(StreamEngine):
@@ -111,11 +112,16 @@ class DetailledStreamEngine(StreamEngine):
         record.state = state
 
     @staticmethod
-    def install(logger, stream=sys.stderr, loglevel=logging.INFO,
-                fmt='%(message)s (%(host)s:%(port)d#%(file)s %(state)s)'):
+    def install(
+        logger,
+        stream=sys.stderr,
+        loglevel=logging.INFO,
+        fmt="%(message)s (%(host)s:%(port)d#%(file)s %(state)s)",
+    ):
         handler = DetailledStreamEngine(stream, loglevel, fmt)
         handler.addFilter(DetailFilter())
         logger.addHandler(handler)
+        return handler
 
 
 class CallbackEngine(logging.Handler):
@@ -137,17 +143,15 @@ class CallbackEngine(logging.Handler):
     def _nop(self, **kwargs):
         """Define a no-op callback to use as a default when no callback is
         provided for a transfer state."""
-        pass
 
     def emit(self, record):
         """Call the defined callback for the transfer state found in the log
         record."""
 
         callback = self.callbacks.get(record.state, self._nop)
-        callback(host=record.host,
-                 port=record.port,
-                 file=record.file,
-                 state=record.state)
+        callback(
+            host=record.host, port=record.port, file=record.file, state=record.state
+        )
 
     @staticmethod
     def install(logger, callbacks=None):
@@ -156,6 +160,7 @@ class CallbackEngine(logging.Handler):
         handler = CallbackEngine(callbacks)
         handler.addFilter(DetailFilter())
         logger.addHandler(handler)
+        return handler
 
 
 def getLogger(name):
@@ -167,4 +172,6 @@ def getLogger(name):
 
     l = logging.getLogger(name)
     l.setLevel(logging.DEBUG)
+    if not l.handlers:
+        l.addHandler(NullEngine())
     return l

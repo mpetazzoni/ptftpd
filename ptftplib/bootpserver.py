@@ -1,5 +1,4 @@
-#!/usr/bin/env python
-# coding=utf-8
+#!/usr/bin/env python3
 
 # Authors:    David Anderson
 #             dave@natulte.net
@@ -31,13 +30,15 @@ complete DHCP server, but just as efficient.
 """
 
 import errno
+import ipaddress
 import logging
 import random
 import socket
 import struct
 import sys
+import time
 
-l = logging.getLogger('bootpd')
+l = logging.getLogger("bootpd")
 
 # The IP protocol number in Ethernet frames.
 ETHERNET_IP_PROTO = 0x800
@@ -45,7 +46,7 @@ ETHERNET_IP_PROTO = 0x800
 # The UDP protocol number in IP datagrams.
 IP_UDP_PROTO = 0x11
 
-# The full size of a BOOTP packet
+# The full minimum size of a BOOTP packet
 BOOTP_PACKET_SIZE = 300
 
 # The BOOTP magic cookie value that precedes option fields.
@@ -78,55 +79,88 @@ BOOTP_OPTION_EXTENSION = 18
 BOOTP_OPTION_END = 255
 
 # Linux ioctl() commands to query the kernel.
-SIOCGIFADDR = 0x8915                  # IP address for interface
-SIOCGIFNETMASK = 0x891B               # Netmask for interface
-SIOCGIFHWADDR = 0x8927                # MAC address for interface
+SIOCGIFADDR = 0x8915  # IP address for interface
+SIOCGIFNETMASK = 0x891B  # Netmask for interface
+SIOCGIFHWADDR = 0x8927  # MAC address for interface
+
+# Maximum number of random probes before falling back to a sequential scan.
+_MAX_RANDOM_PROBES = 64
+
+# BOOTP allocation timeout in seconds.
+BOOTP_LEASE_TIMEOUT = 10 * 60  # 10 minutes
+BOOTP_LEASE_TIMEOUT_INTERNAL = 15 * 60  # 15 minutes
+
+
+class BootpPoolExhausted(Exception):
+    """No IP address is available for allocation."""
+
+
+class NotBootpPacketError(Exception):
+    """Packet being decoded is not a BOOTP packet."""
+
+
+class UninterestingBootpPacket(Exception):
+    """Packet is BOOTP, but we just don't care about it."""
 
 
 def get_ip_config_for_iface(iface):
     """Retrieve and return the IP address/netmask and MAC address of the
     given interface."""
-
-    if 'linux' not in sys.platform:
-        raise NotImplementedError("get_ip_address_for_iface is not "
-                                  "implemented on your OS.")
+    if not sys.platform.startswith("linux"):
+        raise NotImplementedError(
+            f"Interface lookup for {iface} requires Linux (ioctl on Linux only)."
+        )
 
     def ip_from_response(resp):
         return socket.inet_ntoa(resp[20:24])
 
     def mac_from_response(resp):
-        mac = struct.unpack('!6B', resp[18:24])
-        return ':'.join(['%02x' % x for x in mac])
+        mac = struct.unpack("!6B", resp[18:24])
+        return ":".join([f"{x:02x}" for x in mac])
 
     import fcntl
+
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    ifname = struct.pack('256s', iface[:15])
-    ip = fcntl.ioctl(s.fileno(), SIOCGIFADDR, ifname)
-    mask = fcntl.ioctl(s.fileno(), SIOCGIFNETMASK, ifname)
-    mac = fcntl.ioctl(s.fileno(), SIOCGIFHWADDR, ifname)
-    return ip_from_response(ip), ip_from_response(mask), \
-        mac_from_response(mac)
+    try:
+        ifname = struct.pack("256s", iface.encode("utf-8")[:15])
+        ip = fcntl.ioctl(s.fileno(), SIOCGIFADDR, ifname)
+        mask = fcntl.ioctl(s.fileno(), SIOCGIFNETMASK, ifname)
+        mac = fcntl.ioctl(s.fileno(), SIOCGIFHWADDR, ifname)
+        return (ip_from_response(ip), ip_from_response(mask), mac_from_response(mac))
+    finally:
+        s.close()
 
 
 def compute_checksum(message):
     """Calculates the 16-bit one's complement of the one's complement sum
     of a given message."""
-
+    message = bytes(message)
     # If the message length isn't a multiple of 2 bytes, we pad with
     # zeros
     if len(message) % 2:
-        message += struct.pack('x')
+        message += b"\x00"
 
-    # We build our blocks to sum
-    to_sum = struct.unpack('!%dH' % (len(message)/2), message)
-
-    # UDP checksum
     checksum = 0
-    for v in to_sum:
-        checksum += v
-        if checksum > 2**16:
-            checksum = (checksum & 0xFFFF) + 1
-    return 0xFFFF - checksum
+    for i in range(0, len(message), 2):
+        checksum += (message[i] << 8) + message[i + 1]
+        checksum = (checksum & 0xFFFF) + (checksum >> 16)
+    checksum = (checksum & 0xFFFF) + (checksum >> 16)
+    return (~checksum) & 0xFFFF
+
+
+def validate_ipv4(address, description="IP address"):
+    """Validate an IPv4 address and return its canonical string form."""
+    try:
+        return str(ipaddress.IPv4Address(address))
+    except (ipaddress.AddressValueError, ValueError, TypeError):
+        raise ValueError(f"Invalid {description} {address!r}: expected an IPv4 address")
+
+
+def mac_to_str(mac_addr):
+    """Format a 6-byte MAC address as a canonical lower-case string."""
+    if isinstance(mac_addr, str):
+        return mac_addr.lower()
+    return ":".join(f"{b:02x}" for b in bytes(mac_addr[:6]))
 
 
 def _pack_ip(ip_addr):
@@ -141,77 +175,212 @@ def _unpack_ip(ip_addr):
 
 def _pack_mac(mac_addr):
     """Pack a MAC address (00:00:00:00:00:00) into a 6 byte string."""
-    fields = [int(x, 16) for x in mac_addr.split(':')]
-    return struct.pack('!6B', *fields)
+    fields = [int(x, 16) for x in mac_addr.split(":")]
+    return struct.pack("!6B", *fields)
 
 
-class NotBootpPacketError(Exception):
-    """Packet being decoded is not a BOOTP packet."""
+def _pack_str(value, size):
+    """Encode a string to bytes, truncated/padded to a fixed field size."""
+    if isinstance(value, bytes):
+        raw = value
+    else:
+        raw = str(value).encode("utf-8")
+    return raw[:size].ljust(size, b"\x00")
 
 
-class UninterestingBootpPacket(Exception):
-    """Packet is BOOTP, but we just don't care about it."""
+def _unpack_str(value):
+    """Decode a fixed-size NUL-padded byte field to str."""
+    return value.split(b"\x00", 1)[0].decode("utf-8", "replace")
 
 
-class BootpPacket(object):
+def _bootp_options(options):
+    """Generate a sequence of BOOTP options from a raw byte stream."""
+    options = bytes(options)
+    i = 0
+    while i < len(options):
+        code = options[i]
+        if code == BOOTP_OPTION_PAD:
+            i += 1
+            continue
+        if code == BOOTP_OPTION_END:
+            return
+        if i + 1 >= len(options):
+            return
+        data_len = options[i + 1]
+        end = i + 2 + data_len
+        if end > len(options):
+            yield (code, options[i + 2 :])
+            return
+        yield (code, options[i + 2 : end])
+        i = end
+
+
+def _build_ipv4_header(src_ip, dst_ip, payload_len, proto=IP_UDP_PROTO, ttl=0xFF):
+    total_len = 20 + payload_len
+    src = _pack_ip(src_ip)
+    dst = _pack_ip(dst_ip)
+    header = struct.pack(
+        "!BBHHHBBH4s4s", 0x45, 0, total_len, 0, 0, ttl, proto, 0, src, dst
+    )
+    checksum = compute_checksum(header)
+    return struct.pack(
+        "!BBHHHBBH4s4s", 0x45, 0, total_len, 0, 0, ttl, proto, checksum, src, dst
+    )
+
+
+def _build_udp_datagram(src_port, dst_port, src_ip, dst_ip, payload):
+    udp_len = 8 + len(payload)
+    header = struct.pack("!HHHH", src_port, dst_port, udp_len, 0)
+    pseudo = struct.pack(
+        "!4s4sBBH", _pack_ip(src_ip), _pack_ip(dst_ip), 0, IP_UDP_PROTO, udp_len
+    )
+    checksum = compute_checksum(pseudo + header + payload)
+    if checksum == 0:
+        checksum = 0xFFFF
+    header = struct.pack("!HHHH", src_port, dst_port, udp_len, checksum)
+    return header + payload
+
+
+class BootpPacket:
     def __init__(self, pkt):
+        pkt = bytes(pkt)
+        if len(pkt) < 14:
+            raise NotBootpPacketError()
+
         # Check the ethernet type. It needs to be IP (0x800).
-        if struct.unpack('!H', pkt[12:14])[0] != ETHERNET_IP_PROTO:
+        if struct.unpack("!H", pkt[12:14])[0] != ETHERNET_IP_PROTO:
             raise NotBootpPacketError()
         self.server_mac, self.client_mac = pkt[0:6], pkt[6:12]
 
         # Strip off the ethernet frame and check the IP packet type. It should
         # be UDP (0x11)
-        pkt = pkt[14:]
-        if ord(pkt[9]) != IP_UDP_PROTO:
+        ip_packet = pkt[14:]
+        if len(ip_packet) < 20:
+            raise NotBootpPacketError()
+        if ip_packet[9] != IP_UDP_PROTO:
             raise NotBootpPacketError()
 
         # Strip off the IP header and check the source/destination ports in the
         # UDP datagram. The packet should be from port 68 to port 67 to be
         # BOOTP. We don't care about checksum here
-        header_len = (ord(pkt[0]) & 0xF) * 4
-        pkt = pkt[header_len:]
-        (src, dst) = struct.unpack('!2H4x', pkt[:8])
+        header_len = (ip_packet[0] & 0xF) * 4
+        if header_len < 20 or len(ip_packet) < header_len + 8:
+            raise NotBootpPacketError()
+        udp_packet = ip_packet[header_len:]
+        (src, dst) = struct.unpack("!2H", udp_packet[:4])
         if not (src == 68 and dst == 67):
             raise NotBootpPacketError()
 
-        # Looks like a BOOTP request. Strip off the UDP headers, parse out the
-        # interesting data from the base BOOTP packet and check that the magic
-        # cookie is right.
-        pkt = pkt[8:]
-        bootp_fmt = '!4xL20x6s10x64s128xL'
+        # Strip off the UDP headers, parse out the interesting data from the
+        # base BOOTP packet and check that the magic cookie is right.
+        payload = udp_packet[8:]
+        if len(payload) < 240:
+            raise NotBootpPacketError()
+        bootp_fmt = "!BBBBIHH4s4s4s4s16s64s128s"
         bootp_size = struct.calcsize(bootp_fmt)
-        (xid, mac, sname, cookie) = struct.unpack(bootp_fmt, pkt[:bootp_size])
-
-        # We strip off the padding bytes
         try:
-            sname = sname[:sname.index('\x00')]
-        except ValueError:
-            pass
+            (
+                _op,
+                _htype,
+                _hlen,
+                _hops,
+                xid,
+                _secs,
+                _flags,
+                _ciaddr,
+                _yiaddr,
+                _siaddr,
+                _giaddr,
+                chaddr,
+                sname,
+                _file,
+            ) = struct.unpack(bootp_fmt, payload[:bootp_size])
+        except struct.error:
+            raise NotBootpPacketError()
 
-        self.sname = sname
-
-        if cookie != BOOTP_MAGIC_COOKIE or self.client_mac != mac:
+        cookie = struct.unpack("!L", payload[bootp_size : bootp_size + 4])[0]
+        if cookie != BOOTP_MAGIC_COOKIE or self.client_mac != chaddr[:6]:
             raise NotBootpPacketError()
 
         self.xid = xid
+        self.client_mac_str = mac_to_str(self.client_mac)
+        self.sname = _unpack_str(sname)
+        self.unknown_options = list(_bootp_options(payload[bootp_size + 4 :]))
 
 
-class BOOTPServer(object):
-    def __init__(self, interface, bootfile, router=None, tftp_server=None):
+class BOOTPServer:
+    def __init__(
+        self,
+        interface,
+        bootfile,
+        router=None,
+        tftp_server=None,
+        ip=None,
+        netmask=None,
+        mac=None,
+        ip_config=None,
+        create_socket=None,
+    ):
         self.interface = interface
-        self.ip, self.netmask, self.mac = get_ip_config_for_iface(interface)
+        injected = (
+            ip_config is not None
+            or ip is not None
+            or netmask is not None
+            or mac is not None
+        )
+
+        if ip_config is not None:
+            c_ip, c_netmask, c_mac = ip_config
+            ip = ip or c_ip
+            netmask = netmask or c_netmask
+            mac = mac or c_mac
+
+        if ip is None or netmask is None or mac is None:
+            q_ip, q_netmask, q_mac = get_ip_config_for_iface(interface)
+            ip = ip or q_ip
+            netmask = netmask or q_netmask
+            mac = mac or q_mac
+
+        self.ip = validate_ipv4(ip, "server IP address")
+        self.netmask = validate_ipv4(netmask, "netmask")
+        self.mac = mac
         self.hostname = socket.gethostname()
         self.bootfile = bootfile
-        self.router = router or self.ip
-        self.tftp_server = tftp_server or self.ip
+        self.router = (
+            validate_ipv4(router, "router/gateway") if router is not None else self.ip
+        )
+        self.tftp_server = (
+            validate_ipv4(tftp_server, "TFTP server")
+            if tftp_server is not None
+            else self.ip
+        )
+        # Allocations are tracked by client MAC -> (ip, expiry timestamp).
+        # The ips_allocated mapping is kept in sync for compatibility.
+        self.leases = {}
         self.ips_allocated = {}
 
-        self.sock = socket.socket(socket.PF_PACKET, socket.SOCK_RAW)
-        self.sock.bind((self.interface, ETHERNET_IP_PROTO))
+        self._server_int = int(ipaddress.IPv4Address(self.ip))
+        self._netmask_int = int(ipaddress.IPv4Address(self.netmask))
+
+        if create_socket is None:
+            create_socket = not injected
+        if create_socket:
+            if not sys.platform.startswith("linux"):
+                raise NotImplementedError(
+                    "BOOTP server requires Linux (raw PF_PACKET sockets are "
+                    "only available on Linux)."
+                )
+            self.sock = socket.socket(socket.PF_PACKET, socket.SOCK_RAW)
+            self.sock.bind((self.interface, ETHERNET_IP_PROTO))
+        else:
+            self.sock = None
+
+    def _send(self, data):
+        if self.sock is not None:
+            self.sock.send(data)
 
     def serve_forever(self):
-        l.info('Serving BOOTP requests on %s' % self.interface)
+        l.info(f"Serving BOOTP requests on {self.interface}")
         while True:
             data = self.sock.recv(4096)
             try:
@@ -219,6 +388,10 @@ class BOOTPServer(object):
                 self.handle_bootp_request(pkt)
             except (NotBootpPacketError, UninterestingBootpPacket):
                 continue
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception:  # noqa: BLE001 - one bad packet must not kill bootpd
+                l.exception("Error while handling BOOTP packet; continuing")
 
     def handle_bootp_request(self, pkt):
         # If the server is explicitly requested, and it's not ours,
@@ -226,142 +399,246 @@ class BOOTPServer(object):
         if pkt.sname and pkt.sname != self.hostname:
             raise UninterestingBootpPacket()
 
-        ip = self.generate_free_ip()
-        l.info('Offering to boot client %s' % ip)
-        l.info('Booting client %s with file %s' % (ip, self.bootfile))
+        mac = getattr(pkt, "client_mac_str", None) or mac_to_str(pkt.client_mac)
+        now = time.time()
+        self.gc_allocated_ips(now)
 
-        self.sock.send(self.encode_bootp_reply(pkt, ip))
+        try:
+            ip = self._choose_ip(mac, now)
+        except BootpPoolExhausted:
+            l.warning("No free IP address available")
+            return None
+
+        self._record_allocation(mac, ip, now)
+        l.info(f"Offering to boot client {ip}")
+        l.info(f"Booting client {ip} with file {self.bootfile}")
+
+        reply = self.encode_bootp_reply(pkt, ip)
+        self._send(reply)
+        return reply
+
+    @staticmethod
+    def _allocation_active(expiry, now):
+        if isinstance(expiry, bool):
+            return expiry
+        if isinstance(expiry, (int, float)):
+            return expiry > now
+        return bool(expiry)
+
+    def _choose_ip(self, mac, now=None):
+        if now is None:
+            now = time.time()
+        lease = self.leases.get(mac)
+        if lease and lease[1] > now:
+            return lease[0]
+        return self.generate_free_ip(mac=mac, now=now)
+
+    def _record_allocation(self, mac, ip, now=None):
+        if now is None:
+            now = time.time()
+        expiry = now + BOOTP_LEASE_TIMEOUT_INTERNAL
+        old = self.leases.get(mac)
+        if old and old[0] != ip and self.ips_allocated.get(old[0]) == old[1]:
+            self.ips_allocated.pop(old[0], None)
+        self.leases[mac] = (ip, expiry)
+        self.ips_allocated[ip] = expiry
+
+    def gc_allocated_ips(self, now=None):
+        if now is None:
+            now = time.time()
+        expired = [mac for mac, (_ip, to) in self.leases.items() if to <= now]
+        for mac in expired:
+            ip, _to = self.leases.pop(mac)
+            l.info(f"Allocation on {ip} expired")
+        self.ips_allocated.clear()
+        for ip, _expiry in self.leases.values():
+            self.ips_allocated[ip] = _expiry
 
     def encode_bootp_reply(self, request_pkt, client_ip):
         # Basic BOOTP reply
-        reply = struct.pack('!B'    # The op (0x2)
-                            'B'     # The htype (Ethernet -> 0x1)
-                            'B'     # The hlen (0x6)
-                            'x'     # The hops field, useless
-                            'L'     # XID
-                            '2x'    # secs since boot, useless for the server
-                            'H'     # bootp flags (Broadcast -> 0x8000)
-                            '4x'    # ciaddr, useless for the server
-                            '4s'    # Client IP address
-                            '4s'    # Next server IP address (TFTP server)
-                            '4x'    # Gateway IP Adress, useless
-                            '6s'    # Client MAC address
-                            '10x'   # End of MAC Address
-                            '64s'   # Server host name, often useless
-                            '128s'  # PXE boot file
-                            'L',    # Magic cookie
-                            0x2, 0x1, 0x6, request_pkt.xid, 0x8000,
-                            _pack_ip(client_ip), _pack_ip(self.tftp_server),
-                            request_pkt.client_mac, self.hostname,
-                            self.bootfile, BOOTP_MAGIC_COOKIE)
+        reply = struct.pack(
+            "!BBBBIHH4s4s4s4s16s64s128sL",
+            0x2,  # op = BOOTREPLY
+            0x1,  # htype = Ethernet
+            0x6,  # hlen
+            0x0,  # hops
+            request_pkt.xid,
+            0x0,  # secs
+            0x8000,  # flags = broadcast
+            b"\x00" * 4,  # ciaddr
+            _pack_ip(client_ip),  # yiaddr
+            _pack_ip(self.tftp_server),  # siaddr
+            b"\x00" * 4,  # giaddr
+            bytes(request_pkt.client_mac[:6]).ljust(16, b"\x00"),
+            _pack_str(self.hostname, 64),
+            _pack_str(self.bootfile, 128),
+            BOOTP_MAGIC_COOKIE,
+        )
 
         bootp_options = (
             (BOOTP_OPTION_SUBNET, _pack_ip(self.netmask)),
             (BOOTP_OPTION_GATEWAY, _pack_ip(self.router)),
-            )
+        )
 
-        options = ''
         for option, data in bootp_options:
-            options += struct.pack('!BB', option, len(data))
-            options += data
-        reply += options + struct.pack('!B', 0xff)
+            reply += struct.pack("!BB", option, len(data)) + data
+        reply += struct.pack("!B", BOOTP_OPTION_END)
 
         # We add the padding bytes to fit the full size of a BOOTP packet
         if len(reply) < BOOTP_PACKET_SIZE:
-            reply += struct.pack(str(BOOTP_PACKET_SIZE - len(reply)) + 'x')
+            reply += b"\x00" * (BOOTP_PACKET_SIZE - len(reply))
 
-        # Construct the UDP datagram.
-        # First, the checksum. Here we build our pseudo IP headers required
-        # for the checksum, and then compute the checksum.
-        udp_headers = struct.pack('!HHH', 67, 68, len(reply) + 8)
-        pseudo_header = struct.pack('!4s4sxBH', _pack_ip(self.ip),
-                                    _pack_ip('255.255.255.255'), IP_UDP_PROTO,
-                                    len(udp_headers) + 2 + len(reply))
+        # Construct the UDP datagram with a valid checksum.
+        udp = _build_udp_datagram(67, 68, self.ip, "255.255.255.255", reply)
 
-        pseudo_packet = pseudo_header + udp_headers + reply
-        checksum = compute_checksum(pseudo_packet)
-
-        reply = udp_headers + struct.pack('!H', checksum) + reply
-
-        # Now the IP datagram...
-        ip_header1 = struct.pack('!BxH4xBB', 0x45, 20+len(reply), 0xFF,
-                                 IP_UDP_PROTO)
-        ip_header2 = struct.pack('4s4s', _pack_ip(self.ip),
-                                 _pack_ip('255.255.255.255'))
-        checksum = compute_checksum(ip_header1 + ip_header2)
-
-        reply = ip_header1 + struct.pack('!H', checksum) + ip_header2 + reply
+        # Now the IP datagram.
+        ip = _build_ipv4_header(self.ip, "255.255.255.255", len(udp))
 
         # And finally the ethernet frame.
-        reply = struct.pack('!6s6sH', _pack_mac('ff:ff:ff:ff:ff:ff'),
-                            _pack_mac(self.mac),
-                            ETHERNET_IP_PROTO) + reply
+        return (
+            struct.pack(
+                "!6s6sH",
+                _pack_mac("ff:ff:ff:ff:ff:ff"),
+                _pack_mac(self.mac),
+                ETHERNET_IP_PROTO,
+            )
+            + ip
+            + udp
+        )
 
-        # And here is our BOOTP packet
-        return reply
+    def generate_free_ip(self, mac=None, now=None):
+        network = self._server_int & self._netmask_int
+        broadcast = network | (~self._netmask_int & 0xFFFFFFFF)
+        low, high = network + 1, broadcast - 1
+        if low > high:
+            raise BootpPoolExhausted("Empty address pool")
 
-    def generate_free_ip(self):
-        server_ip = struct.unpack('!L', _pack_ip(self.ip))[0]
-        netmask = struct.unpack('!L', _pack_ip(self.netmask))[0]
-        anti_netmask = 0xFFFFFFFF - netmask
+        if now is None:
+            now = time.time()
 
-        while True:
-            entropy = random.getrandbits(32)
-
-            client_ip = (server_ip & netmask) | (entropy & anti_netmask)
-
-            # Exclude using the server's address, the network's address, the
-            # broadcast address, and any IP already in use.
-            if (client_ip == server_ip or
-                    (client_ip & netmask) == 0 or
-                    (client_ip | netmask) == 0xFFFFFFFF):
+        occupied = set()
+        active_lease_ips = set()
+        for other_mac, (ip, expiry) in self.leases.items():
+            try:
+                ip_int = int(ipaddress.IPv4Address(ip))
+            except (ipaddress.AddressValueError, ValueError):
                 continue
-
-            ip = _unpack_ip(struct.pack('!L', client_ip))
-            if ip in self.ips_allocated:
+            if not self._allocation_active(expiry, now):
                 continue
+            active_lease_ips.add(ip_int)
+            if mac is None or other_mac != mac:
+                occupied.add(ip_int)
+        for alloc_ip, alloc_expiry in self.ips_allocated.items():
+            try:
+                alloc_int = int(ipaddress.IPv4Address(alloc_ip))
+            except (ipaddress.AddressValueError, ValueError):
+                continue
+            if alloc_int in active_lease_ips:
+                continue
+            if self._allocation_active(alloc_expiry, now):
+                occupied.add(alloc_int)
+        occupied.add(self._server_int)
 
-            return ip
+        capacity = high - low + 1
+        occupied_in_range = sum(1 for ip in occupied if low <= ip <= high)
+        if occupied_in_range >= capacity:
+            raise BootpPoolExhausted("No free address available")
+
+        span = high - low + 1
+        for _ in range(min(span, _MAX_RANDOM_PROBES)):
+            candidate = low + random.randrange(span)
+            if candidate not in occupied:
+                return str(ipaddress.IPv4Address(candidate))
+
+        start_offset = random.randrange(span)
+        for i in range(span):
+            candidate = low + (start_offset + i) % span
+            if candidate not in occupied:
+                return str(ipaddress.IPv4Address(candidate))
+
+        raise BootpPoolExhausted("No free address available")
 
 
-def main():
+def main(argv=None):
     import optparse
 
     usage = "Usage: %prog <interface> <PXE boot file>"
     parser = optparse.OptionParser(usage=usage)
-    parser.add_option("-t", "--tftp-server", dest="tftp_server",
-                      help="The IP address of the TFTP server, if not running "
-                      "on this machine", default=None)
-    parser.add_option("-g", "--gateway", dest="router",
-                      help="The IP address of the default gateway, if not "
-                      "this machine", default=None)
-    parser.add_option("-v", "--verbose", dest="loglevel", action="store_const",
-                      const=logging.INFO, help="Output information messages",
-                      default=logging.WARNING)
+    parser.add_option(
+        "-t",
+        "--tftp-server",
+        dest="tftp_server",
+        help="The IP address of the TFTP server, if not running on this machine",
+        default=None,
+    )
+    parser.add_option(
+        "-g",
+        "--gateway",
+        dest="router",
+        help="The IP address of the default gateway, if not this machine",
+        default=None,
+    )
+    parser.add_option(
+        "-v",
+        "--verbose",
+        dest="loglevel",
+        action="store_const",
+        const=logging.INFO,
+        help="Output information messages",
+        default=logging.WARNING,
+    )
+    parser.add_option(
+        "-D",
+        "--debug",
+        dest="loglevel",
+        action="store_const",
+        const=logging.DEBUG,
+        help="Output debugging information",
+    )
 
-    (options, args) = parser.parse_args()
+    (options, args) = parser.parse_args(argv)
 
     if len(args) != 2:
         parser.print_help()
         return 1
 
+    try:
+        if options.tftp_server is not None:
+            validate_ipv4(options.tftp_server, "TFTP server")
+        if options.router is not None:
+            validate_ipv4(options.router, "router/gateway")
+    except ValueError as e:
+        sys.stderr.write(f"Configuration error: {e}\n")
+        return 1
+
     iface, bootfile = args
 
-    logging.basicConfig(stream=sys.stdout, level=options.loglevel,
-                        format='%(levelname)s(%(name)s): %(message)s')
+    logging.basicConfig(
+        stream=sys.stdout,
+        level=options.loglevel,
+        format="%(levelname)s(%(name)s): %(message)s",
+    )
 
     try:
-        server = BOOTPServer(iface, bootfile, router=options.router,
-                             tftp_server=options.tftp_server)
+        server = BOOTPServer(
+            iface, bootfile, router=options.router, tftp_server=options.tftp_server
+        )
         server.serve_forever()
-    except socket.error as e:
-        sys.stderr.write('Socket error (%s): %s!\n' %
-                         (errno.errorcode[e.args[0]], e.args[1]))
+    except NotImplementedError as e:
+        sys.stderr.write(f"{e}\n")
+        return 1
+    except ValueError as e:
+        sys.stderr.write(f"Configuration error: {e}\n")
+        return 1
+    except OSError as e:
+        code = errno.errorcode.get(e.errno, e.errno)
+        sys.stderr.write(f"Socket error ({code}): {e}!\n")
         return 1
 
     return 0
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     try:
         sys.exit(main())
     except KeyboardInterrupt:

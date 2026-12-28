@@ -1,0 +1,78 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ptftpd"
+dynamic = ["version"]
+description = "pTFTPd, a pure-Python TFTP and PXE tool suite"
+requires-python = ">=3.11"
+readme = "README.rst"
+authors = [
+  { name = "Maxime Petazzoni", email = "maxime.petazzoni@bulix.org" },
+]
+license = "GPL-3.0-or-later"
+license-files = ["COPYING"]
+keywords = ["tftp", "pxe", "dhcp", "bootp", "networking"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "Intended Audience :: System Administrators",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Topic :: Internet",
+  "Topic :: System :: Networking",
+]
+dependencies = []
+
+[project.scripts]
+bootpd = "ptftplib.bootpserver:main"
+dhcpd = "ptftplib.dhcpserver:main"
+ptftp = "ptftplib.tftpclient:main"
+ptftpd = "ptftplib.tftpserver:main"
+pxed = "ptftplib.pxeserver:main"
+
+[project.urls]
+Repository = "https://github.com/mpetazzoni/ptftpd"
+Issues = "https://github.com/mpetazzoni/ptftpd/issues"
+PyPI = "https://pypi.org/project/ptftpd/"
+
+[tool.hatch.version]
+path = "ptftplib/version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["ptftplib"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/ptftplib",
+  "/doc",
+  "/README.rst",
+  "/COPYING",
+  "/CHANGELOG.rst",
+  "/AUTHORS",
+]
+
+[dependency-groups]
+dev = [
+    "pre-commit",
+    "pytest",
+    "ruff",
+    "twine",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.uv]
+required-version = ">=0.13.5,<0.14"
