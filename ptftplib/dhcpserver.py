@@ -54,6 +54,7 @@ DHCP_OP_DHCPDISCOVER = 1
 DHCP_OP_DHCPOFFER = 2
 DHCP_OP_DHCPREQUEST = 3
 DHCP_OP_DHCPACK = 5
+DHCP_OP_DHCPNAK = 6
 
 # DHCP options we care about.
 DHCP_OPTION_PAD = 0
@@ -79,6 +80,9 @@ DHCP_CLIENT_UUID_LENGTH = 16
 # the client wrap up cleanly.
 DHCP_LEASE_TIMEOUT = 10 * 60  # 10 minutes
 DHCP_LEASE_TIMEOUT_INTERNAL = 15 * 60  # 15 minutes
+
+# How long a MAC stays in known_pxe_clients after its last PXE request.
+DHCP_KNOWN_CLIENT_TIMEOUT = DHCP_LEASE_TIMEOUT_INTERNAL
 
 # Linux ioctl() commands to query the kernel.
 SIOCGIFADDR = 0x8915  # IP address for interface
@@ -165,6 +169,14 @@ def _dhcp_options(options):
             return
         yield (code, options[i + 2 : end])
         i = end
+
+
+def validate_ipv4(address, description="IP address"):
+    """Validate an IPv4 address and return its canonical string form."""
+    try:
+        return str(ipaddress.IPv4Address(address))
+    except (ipaddress.AddressValueError, ValueError, TypeError):
+        raise ValueError(f"Invalid {description} {address!r}: expected an IPv4 address")
 
 
 def _pack_ip(ip_addr):
@@ -287,8 +299,10 @@ def parse_scope(scope, server_ip, netmask):
     network = server_int & mask
     broadcast = network | (~mask & 0xFFFFFFFF)
 
-    if not start_int < end_int:
-        raise ValueError(f"Invalid scope {start}-{end}: start must be lower than end")
+    if start_int > end_int:
+        raise ValueError(
+            f"Invalid scope {start}-{end}: start must be lower than or equal to end"
+        )
     if (start_int & mask) != network or (end_int & mask) != network:
         raise ValueError(
             f"Invalid scope {start}-{end}: addresses are not in the server subnet {ipaddress.IPv4Address(network)}"
@@ -353,7 +367,7 @@ class DhcpPacket:
                 xid,
                 _secs,
                 _flags,
-                _ciaddr,
+                ciaddr,
                 _yiaddr,
                 _siaddr,
                 _giaddr,
@@ -370,6 +384,7 @@ class DhcpPacket:
             raise NotDhcpPacketError()
 
         self.xid = xid
+        self.ciaddr = _unpack_ip(ciaddr)
         self.uuid = "not specified"
         self.op = None
 
@@ -382,6 +397,7 @@ class DhcpPacket:
         self.unknown_options = []
         self.is_pxe_request = False
         self.requested_ip = None
+        self.server_id = None
 
         for option, value in _dhcp_options(options):
             if option == DHCP_OPTION_OP and value:
@@ -389,6 +405,8 @@ class DhcpPacket:
                 # We only care about interesting "incoming" DHCP ops.
                 if self.op not in (DHCP_OP_DHCPDISCOVER, DHCP_OP_DHCPREQUEST):
                     raise UninterestingDhcpPacket()
+            elif option == DHCP_OPTION_SERVER_ID and len(value) == 4:
+                self.server_id = _unpack_ip(value)
             elif option in (DHCP_OPTION_CLIENT_UUID, DHCP_OPTION_CLIENT_UUID2):
                 if len(value) == DHCP_CLIENT_UUID_LENGTH + 1:
                     # First byte is the hardware type (typically 0).
@@ -446,13 +464,21 @@ class DHCPServer:
             netmask = netmask or q_netmask
             mac = mac or q_mac
 
-        self.ip = ip
-        self.netmask = netmask
+        self.ip = validate_ipv4(ip, "server IP address")
+        self.netmask = validate_ipv4(netmask, "netmask")
         self.mac = mac
+        if name_servers is not None:
+            name_servers = [validate_ipv4(ns, "name server") for ns in name_servers]
         self.name_servers = name_servers
         self.bootfile = bootfile
-        self.router = router or self.ip
-        self.tftp_server = tftp_server or self.ip
+        self.router = (
+            validate_ipv4(router, "router/gateway") if router is not None else self.ip
+        )
+        self.tftp_server = (
+            validate_ipv4(tftp_server, "TFTP server")
+            if tftp_server is not None
+            else self.ip
+        )
         self.answer_all_requests = answer_all_requests
         self.accept_known_clients = accept_known_clients
 
@@ -466,6 +492,7 @@ class DHCPServer:
         self.ips_allocated = {}
         # MAC addresses seen making PXE requests, used by known-client mode.
         self.known_pxe_clients = set()
+        self._known_pxe_client_expiry = {}
 
         if create_socket is None:
             create_socket = not injected
@@ -489,6 +516,10 @@ class DHCPServer:
                 self.handle_dhcp_request(pkt)
             except (NotDhcpPacketError, UninterestingDhcpPacket):
                 continue
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception:  # noqa: BLE001 - one bad packet must not kill dhcpd
+                l.exception("Error while handling DHCP packet; continuing")
 
     def _subnet_bounds(self):
         network = self._server_int & self._netmask_int
@@ -511,11 +542,27 @@ class DHCPServer:
             return "unknown"
         return mac_to_str(client_mac)
 
+    def _remember_pxe_client(self, mac, now=None):
+        if now is None:
+            now = time.time()
+        self.known_pxe_clients.add(mac)
+        self._known_pxe_client_expiry[mac] = now + DHCP_KNOWN_CLIENT_TIMEOUT
+
     def handle_dhcp_request(self, pkt):
         mac = self._client_mac(pkt)
 
+        # Never answer requests aimed at another DHCP server.
+        server_id = getattr(pkt, "server_id", None)
+        if server_id and server_id != self.ip:
+            l.info(f"Ignoring DHCP request from {mac} addressed to server {server_id}")
+            return None
+
+        now = time.time()
+        # Clean up old leases and known clients before handling the request.
+        self.gc_allocated_ips(now)
+
         if pkt.is_pxe_request:
-            self.known_pxe_clients.add(mac)
+            self._remember_pxe_client(mac, now)
 
         if (
             not pkt.is_pxe_request
@@ -525,9 +572,8 @@ class DHCPServer:
             l.info(f"Ignoring non-PXE DHCP request from {mac}")
             return None
 
-        # Clean up old leases before trying to get one for our new
-        # client.
-        self.gc_allocated_ips()
+        if pkt.op == DHCP_OP_DHCPREQUEST:
+            return self._handle_request_message(pkt, mac, now)
 
         try:
             ip = self._choose_ip(pkt, mac)
@@ -535,13 +581,48 @@ class DHCPServer:
             l.warning(f"No free IP address available for client {mac}")
             return None
 
-        self._record_lease(mac, ip)
+        self._record_lease(mac, ip, now=now)
+        l.info(f"Offering to boot client {ip} (uuid : {pkt.uuid})")
 
-        if pkt.op == DHCP_OP_DHCPDISCOVER:
-            l.info(f"Offering to boot client {ip} (uuid : {pkt.uuid})")
-        else:
-            l.info(f"PXE booting client {ip} (uuid : {pkt.uuid})")
+        reply = self.encode_dhcp_reply(pkt, ip)
+        self._send(reply)
+        return reply
 
+    def _requested_ip_for_request(self, pkt):
+        if pkt.requested_ip:
+            return pkt.requested_ip
+        if getattr(pkt, "ciaddr", None) not in (None, "0.0.0.0"):
+            return pkt.ciaddr
+        return None
+
+    def _handle_request_message(self, pkt, mac, now):
+        requested_ip = self._requested_ip_for_request(pkt)
+        if requested_ip is not None:
+            if self._is_usable_ip(requested_ip, mac=mac, now=now):
+                ip = requested_ip
+                self._record_lease(mac, ip, now=now)
+                l.info(f"PXE booting client {ip} (uuid : {pkt.uuid})")
+                reply = self.encode_dhcp_reply(pkt, ip)
+                self._send(reply)
+                return reply
+
+            l.info(
+                f"NAKing DHCP request from {mac} for unavailable address {requested_ip}"
+            )
+            reply = self.encode_dhcp_reply(pkt, "0.0.0.0", nak=True)
+            self._send(reply)
+            return reply
+
+        try:
+            ip = self._choose_ip(pkt, mac)
+        except DhcpPoolExhausted:
+            l.warning(f"No free IP address available for client {mac}")
+            reply = self.encode_dhcp_reply(pkt, "0.0.0.0", nak=True)
+            self._send(reply)
+            return reply
+
+        self._record_lease(mac, ip, now=now)
+        l.info(f"PXE booting client {ip} (uuid : {pkt.uuid})")
         reply = self.encode_dhcp_reply(pkt, ip)
         self._send(reply)
         return reply
@@ -628,10 +709,27 @@ class DHCPServer:
         for ip, _expiry in self.leases.values():
             self.ips_allocated[ip] = _expiry
 
-    def encode_dhcp_reply(self, request_pkt, client_ip):
-        bootfile = _pack_str(self.bootfile, 128)
+        expired_clients = [
+            mac
+            for mac, expiry in self._known_pxe_client_expiry.items()
+            if expiry <= now
+        ]
+        for mac in expired_clients:
+            self._known_pxe_client_expiry.pop(mac, None)
+            self.known_pxe_clients.discard(mac)
+
+    def encode_dhcp_reply(self, request_pkt, client_ip, nak=False):
         sname = b"\x00" * 64
         chaddr = bytes(request_pkt.client_mac[:6]).ljust(16, b"\x00")
+
+        if nak:
+            bootfile = b"\x00" * 128
+            yiaddr = b"\x00" * 4
+            siaddr = b"\x00" * 4
+        else:
+            bootfile = _pack_str(self.bootfile, 128)
+            yiaddr = _pack_ip(client_ip)
+            siaddr = _pack_ip(self.tftp_server)
 
         # Basic DHCP reply
         reply = struct.pack(
@@ -644,8 +742,8 @@ class DHCPServer:
             0x0,  # secs
             0x0,  # flags
             b"\x00" * 4,  # ciaddr
-            _pack_ip(client_ip),  # yiaddr
-            _pack_ip(self.tftp_server),  # siaddr
+            yiaddr,  # yiaddr
+            siaddr,  # siaddr
             b"\x00" * 4,  # giaddr
             chaddr,
             sname,
@@ -653,20 +751,27 @@ class DHCPServer:
             DHCP_MAGIC_COOKIE,
         )
 
-        # DHCP options relevant to PXE
-        reply_kind = {
-            DHCP_OP_DHCPDISCOVER: DHCP_OP_DHCPOFFER,
-            DHCP_OP_DHCPREQUEST: DHCP_OP_DHCPACK,
-        }[request_pkt.op]
-        dhcp_options = [
-            (DHCP_OPTION_OP, bytes([reply_kind])),
-            (DHCP_OPTION_LEASE_TIME, struct.pack("!L", DHCP_LEASE_TIMEOUT)),
-            (DHCP_OPTION_SUBNET, _pack_ip(self.netmask)),
-            (DHCP_OPTION_ROUTER, _pack_ip(self.router)),
-            (DHCP_OPTION_SERVER_ID, _pack_ip(self.ip)),
-        ]
+        if nak:
+            reply_kind = DHCP_OP_DHCPNAK
+            dhcp_options = [
+                (DHCP_OPTION_OP, bytes([reply_kind])),
+                (DHCP_OPTION_SERVER_ID, _pack_ip(self.ip)),
+            ]
+        else:
+            # DHCP options relevant to PXE
+            reply_kind = {
+                DHCP_OP_DHCPDISCOVER: DHCP_OP_DHCPOFFER,
+                DHCP_OP_DHCPREQUEST: DHCP_OP_DHCPACK,
+            }[request_pkt.op]
+            dhcp_options = [
+                (DHCP_OPTION_OP, bytes([reply_kind])),
+                (DHCP_OPTION_LEASE_TIME, struct.pack("!L", DHCP_LEASE_TIMEOUT)),
+                (DHCP_OPTION_SUBNET, _pack_ip(self.netmask)),
+                (DHCP_OPTION_ROUTER, _pack_ip(self.router)),
+                (DHCP_OPTION_SERVER_ID, _pack_ip(self.ip)),
+            ]
 
-        if self.name_servers:
+        if not nak and self.name_servers:
             dns_servers = b"".join(_pack_ip(ns) for ns in self.name_servers)
             dhcp_options.append((DHCP_OPTION_DNS, dns_servers))
 
@@ -836,6 +941,17 @@ def main(argv=None):
     if options.name_servers and len(options.name_servers) > 3:
         print("Error: up to 3 DNS servers allowed\n")
         parser.print_help()
+        return 1
+
+    try:
+        if options.tftp_server is not None:
+            validate_ipv4(options.tftp_server, "TFTP server")
+        if options.router is not None:
+            validate_ipv4(options.router, "router/gateway")
+        for name_server in options.name_servers or []:
+            validate_ipv4(name_server, "name server")
+    except ValueError as e:
+        sys.stderr.write(f"Configuration error: {e}\n")
         return 1
 
     iface, bootfile = args

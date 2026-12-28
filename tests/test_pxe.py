@@ -116,6 +116,9 @@ def test_main_passes_options_to_dhcp_and_tftp(monkeypatch):
         def serve_forever(self):
             captured["tftp_served"] = True
 
+        def server_close(self):
+            captured["tftp_closed"] = True
+
     monkeypatch.setattr(pxeserver, "DHCPThread", FakeDHCPThread)
     monkeypatch.setattr(pxeserver.tftpserver, "TFTPServer", FakeTFTPServer)
     monkeypatch.setattr(
@@ -158,6 +161,66 @@ def test_main_passes_options_to_dhcp_and_tftp(monkeypatch):
     }
     assert captured["dhcp_started"]
     assert captured["tftp_served"]
+    assert captured["tftp_closed"]
+
+
+def test_dhcp_thread_survives_server_exception(monkeypatch):
+    class FailingDHCP:
+        def __init__(self, *a, **k):
+            pass
+
+        def serve_forever(self):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(dhcpserver, "DHCPServer", FailingDHCP)
+    thread = pxeserver.DHCPThread("eth0", "pxelinux.0", None, False, None)
+    # run() must not propagate per-server failures from the background thread.
+    thread.run()
+
+
+def test_main_closes_tftp_when_serve_interrupted(monkeypatch):
+    captured = {}
+
+    class FakeDHCPThread:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            captured["dhcp_started"] = True
+
+    class InterruptedTFTP:
+        def __init__(self, *a, **k):
+            pass
+
+        def serve_forever(self):
+            raise KeyboardInterrupt()
+
+        def server_close(self):
+            captured["tftp_closed"] = True
+
+    monkeypatch.setattr(pxeserver, "DHCPThread", FakeDHCPThread)
+    monkeypatch.setattr(pxeserver.tftpserver, "TFTPServer", InterruptedTFTP)
+    monkeypatch.setattr(
+        pxeserver.notify.StreamEngine, "install", staticmethod(lambda *a, **k: None)
+    )
+    with pytest.raises(KeyboardInterrupt):
+        pxeserver.main(["eth0", "/srv/tftp", "pxelinux.0"])
+    assert captured["dhcp_started"]
+    assert captured["tftp_closed"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-t", "bad", "eth0", "/srv/tftp", "pxelinux.0"],
+        ["-g", "300.1.1.1", "eth0", "/srv/tftp", "pxelinux.0"],
+        ["-n", "not-an-ip", "eth0", "/srv/tftp", "pxelinux.0"],
+    ],
+)
+def test_main_rejects_invalid_ip_options(argv, capsys):
+    assert pxeserver.main(argv) == 1
+    err = capsys.readouterr().err
+    assert "Configuration error" in err
 
 
 def test_main_surfaces_non_linux_error_cleanly(monkeypatch, capsys):

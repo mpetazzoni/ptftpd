@@ -269,3 +269,177 @@ def test_bootp_pool_exhausted_generate():
     # /31: no usable hosts (network .0, broadcast .1=server effectively).
     with pytest.raises(BootpPoolExhausted):
         server.generate_free_ip()
+
+
+def test_bootp_same_mac_reuses_address_and_extends_expiry(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(bootpserver.time, "time", lambda: clock[0])
+    server = make_server(ip="192.168.1.1", netmask="255.255.255.252")
+    sock = FakeSocket()
+    server.sock = sock
+    mac = b"\x02\x00\x00\x00\x00\x11"
+
+    request = BootpPacket(build_bootp_request(mac=mac))
+    reply1 = server.handle_bootp_request(request)
+    ip1 = str(
+        ipaddress.IPv4Address(struct.unpack("!4s", reply1[14 + 20 + 8 + 16 :][:4])[0])
+    )
+    assert ip1 == "192.168.1.2"
+    assert server.leases["02:00:00:00:00:11"] == (
+        ip1,
+        1000.0 + bootpserver.BOOTP_LEASE_TIMEOUT_INTERNAL,
+    )
+
+    clock[0] += 100.0
+    reply2 = server.handle_bootp_request(BootpPacket(build_bootp_request(mac=mac)))
+    ip2 = str(
+        ipaddress.IPv4Address(struct.unpack("!4s", reply2[14 + 20 + 8 + 16 :][:4])[0])
+    )
+    assert ip2 == ip1
+    assert len(server.leases) == 1
+    assert len(server.ips_allocated) == 1
+    assert server.leases["02:00:00:00:00:11"] == (
+        ip1,
+        1100.0 + bootpserver.BOOTP_LEASE_TIMEOUT_INTERNAL,
+    )
+
+
+def test_bootp_different_macs_get_different_addresses():
+    server = make_server(ip="192.168.1.1", netmask="255.255.255.248")
+    sock = FakeSocket()
+    server.sock = sock
+    seen = {}
+    for i in range(5):
+        mac = bytes([2, 0, 0, 0, 0, i + 1])
+        reply = server.handle_bootp_request(BootpPacket(build_bootp_request(mac=mac)))
+        ip = str(
+            ipaddress.IPv4Address(
+                struct.unpack("!4s", reply[14 + 20 + 8 + 16 :][:4])[0]
+            )
+        )
+        seen[mac] = ip
+    assert len(set(seen.values())) == 5
+    assert len(server.leases) == 5
+    assert len(server.ips_allocated) == 5
+
+
+def test_bootp_expired_allocation_reclaimed(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(bootpserver.time, "time", lambda: clock[0])
+    server = make_server(ip="192.168.1.1", netmask="255.255.255.252")
+    sock = FakeSocket()
+    server.sock = sock
+    mac1 = b"\x02\x00\x00\x00\x00\x21"
+    mac2 = b"\x02\x00\x00\x00\x00\x22"
+
+    reply1 = server.handle_bootp_request(BootpPacket(build_bootp_request(mac=mac1)))
+    ip1 = str(
+        ipaddress.IPv4Address(struct.unpack("!4s", reply1[14 + 20 + 8 + 16 :][:4])[0])
+    )
+    assert ip1 == "192.168.1.2"
+
+    # Pool is now exhausted for a different MAC.
+    assert (
+        server.handle_bootp_request(BootpPacket(build_bootp_request(mac=mac2))) is None
+    )
+
+    clock[0] = 1000.0 + bootpserver.BOOTP_LEASE_TIMEOUT_INTERNAL + 1
+    server.gc_allocated_ips()
+    assert server.leases == {}
+    assert server.ips_allocated == {}
+
+    # The expired allocation can be reclaimed by another MAC.
+    reply2 = server.handle_bootp_request(BootpPacket(build_bootp_request(mac=mac2)))
+    ip2 = str(
+        ipaddress.IPv4Address(struct.unpack("!4s", reply2[14 + 20 + 8 + 16 :][:4])[0])
+    )
+    assert ip2 == ip1
+    assert list(server.leases) == ["02:00:00:00:00:22"]
+
+
+def test_bootp_serve_forever_survives_bad_packets_and_errors():
+    server = make_server(ip="192.168.1.1", netmask="255.255.255.248")
+    valid = build_bootp_request(mac=b"\x02\x00\x00\x00\x00\x31")
+    packets = [b"short", valid, valid]
+
+    class ScriptedSocket:
+        def __init__(self):
+            self.sent = []
+
+        def recv(self, _size):
+            if not packets:
+                raise KeyboardInterrupt()
+            return packets.pop(0)
+
+        def send(self, data):
+            self.sent.append(data)
+
+    sock = ScriptedSocket()
+    server.sock = sock
+    original = server.handle_bootp_request
+    calls = {"count": 0}
+
+    def flaky_handle(pkt):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("boom")
+        return original(pkt)
+
+    server.handle_bootp_request = flaky_handle
+    with pytest.raises(KeyboardInterrupt):
+        server.serve_forever()
+    assert calls["count"] == 2
+    assert len(sock.sent) == 1
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"tftp_server": "not-an-ip"},
+        {"router": "300.1.1.1"},
+        {"ip": "not-an-ip"},
+        {"netmask": "bad-mask"},
+    ],
+)
+def test_bootp_server_init_rejects_invalid_ip_configuration(kwargs):
+    with pytest.raises(ValueError):
+        make_server(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-t", "bad", "eth0", "pxelinux.0"],
+        ["-g", "300.1.1.1", "eth0", "pxelinux.0"],
+    ],
+)
+def test_bootp_main_rejects_invalid_ip_options(argv, capsys):
+    assert bootpserver.main(argv) == 1
+    err = capsys.readouterr().err
+    assert "Configuration error" in err
+
+
+def test_bootp_main_passes_options_to_server(monkeypatch):
+    captured = {}
+
+    class FakeServer:
+        def __init__(self, iface, bootfile, **kwargs):
+            captured["iface"] = iface
+            captured["bootfile"] = bootfile
+            captured.update(kwargs)
+
+        def serve_forever(self):
+            captured["served"] = True
+
+    monkeypatch.setattr(bootpserver, "BOOTPServer", FakeServer)
+    rc = bootpserver.main(
+        ["-t", "192.168.1.2", "-g", "192.168.1.254", "eth0", "pxelinux.0"]
+    )
+    assert rc == 0
+    assert captured == {
+        "iface": "eth0",
+        "bootfile": "pxelinux.0",
+        "router": "192.168.1.254",
+        "tftp_server": "192.168.1.2",
+        "served": True,
+    }

@@ -62,7 +62,12 @@ class DHCPThread(threading.Thread):
         )
 
     def run(self):
-        self.server.serve_forever()
+        try:
+            self.server.serve_forever()
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 - thread must stay alive
+            l.exception("Error in DHCP server thread; continuing")
 
 
 def build_option_parser():
@@ -160,6 +165,17 @@ def main(argv=None):
         parser.print_help()
         return 1
 
+    try:
+        if options.router is not None:
+            dhcpserver.validate_ipv4(options.router, "router/gateway")
+        if options.tftp_server is not None:
+            dhcpserver.validate_ipv4(options.tftp_server, "TFTP server")
+        for name_server in options.name_servers or []:
+            dhcpserver.validate_ipv4(name_server, "name server")
+    except ValueError as e:
+        sys.stderr.write(f"Configuration error: {e}\n")
+        return 1
+
     iface, root, bootfile = args
 
     # Setup notification logging
@@ -208,8 +224,11 @@ def main(argv=None):
         sys.stderr.write(f"Socket error ({code}): {e}!\n")
         return 1
 
-    dhcp.start()
-    tftp.serve_forever()
+    try:
+        dhcp.start()
+        tftp.serve_forever()
+    finally:
+        tftp.server_close()
     return 0
 
 

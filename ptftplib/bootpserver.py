@@ -36,6 +36,7 @@ import random
 import socket
 import struct
 import sys
+import time
 
 l = logging.getLogger("bootpd")
 
@@ -84,6 +85,10 @@ SIOCGIFHWADDR = 0x8927  # MAC address for interface
 
 # Maximum number of random probes before falling back to a sequential scan.
 _MAX_RANDOM_PROBES = 64
+
+# BOOTP allocation timeout in seconds.
+BOOTP_LEASE_TIMEOUT = 10 * 60  # 10 minutes
+BOOTP_LEASE_TIMEOUT_INTERNAL = 15 * 60  # 15 minutes
 
 
 class BootpPoolExhausted(Exception):
@@ -141,6 +146,21 @@ def compute_checksum(message):
         checksum = (checksum & 0xFFFF) + (checksum >> 16)
     checksum = (checksum & 0xFFFF) + (checksum >> 16)
     return (~checksum) & 0xFFFF
+
+
+def validate_ipv4(address, description="IP address"):
+    """Validate an IPv4 address and return its canonical string form."""
+    try:
+        return str(ipaddress.IPv4Address(address))
+    except (ipaddress.AddressValueError, ValueError, TypeError):
+        raise ValueError(f"Invalid {description} {address!r}: expected an IPv4 address")
+
+
+def mac_to_str(mac_addr):
+    """Format a 6-byte MAC address as a canonical lower-case string."""
+    if isinstance(mac_addr, str):
+        return mac_addr.lower()
+    return ":".join(f"{b:02x}" for b in bytes(mac_addr[:6]))
 
 
 def _pack_ip(ip_addr):
@@ -283,6 +303,7 @@ class BootpPacket:
             raise NotBootpPacketError()
 
         self.xid = xid
+        self.client_mac_str = mac_to_str(self.client_mac)
         self.sname = _unpack_str(sname)
         self.unknown_options = list(_bootp_options(payload[bootp_size + 4 :]))
 
@@ -320,13 +341,22 @@ class BOOTPServer:
             netmask = netmask or q_netmask
             mac = mac or q_mac
 
-        self.ip = ip
-        self.netmask = netmask
+        self.ip = validate_ipv4(ip, "server IP address")
+        self.netmask = validate_ipv4(netmask, "netmask")
         self.mac = mac
         self.hostname = socket.gethostname()
         self.bootfile = bootfile
-        self.router = router or self.ip
-        self.tftp_server = tftp_server or self.ip
+        self.router = (
+            validate_ipv4(router, "router/gateway") if router is not None else self.ip
+        )
+        self.tftp_server = (
+            validate_ipv4(tftp_server, "TFTP server")
+            if tftp_server is not None
+            else self.ip
+        )
+        # Allocations are tracked by client MAC -> (ip, expiry timestamp).
+        # The ips_allocated mapping is kept in sync for compatibility.
+        self.leases = {}
         self.ips_allocated = {}
 
         self._server_int = int(ipaddress.IPv4Address(self.ip))
@@ -358,6 +388,10 @@ class BOOTPServer:
                 self.handle_bootp_request(pkt)
             except (NotBootpPacketError, UninterestingBootpPacket):
                 continue
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception:  # noqa: BLE001 - one bad packet must not kill bootpd
+                l.exception("Error while handling BOOTP packet; continuing")
 
     def handle_bootp_request(self, pkt):
         # If the server is explicitly requested, and it's not ours,
@@ -365,19 +399,60 @@ class BOOTPServer:
         if pkt.sname and pkt.sname != self.hostname:
             raise UninterestingBootpPacket()
 
+        mac = getattr(pkt, "client_mac_str", None) or mac_to_str(pkt.client_mac)
+        now = time.time()
+        self.gc_allocated_ips(now)
+
         try:
-            ip = self.generate_free_ip()
+            ip = self._choose_ip(mac, now)
         except BootpPoolExhausted:
             l.warning("No free IP address available")
             return None
 
-        self.ips_allocated[ip] = True
+        self._record_allocation(mac, ip, now)
         l.info(f"Offering to boot client {ip}")
         l.info(f"Booting client {ip} with file {self.bootfile}")
 
         reply = self.encode_bootp_reply(pkt, ip)
         self._send(reply)
         return reply
+
+    @staticmethod
+    def _allocation_active(expiry, now):
+        if isinstance(expiry, bool):
+            return expiry
+        if isinstance(expiry, (int, float)):
+            return expiry > now
+        return bool(expiry)
+
+    def _choose_ip(self, mac, now=None):
+        if now is None:
+            now = time.time()
+        lease = self.leases.get(mac)
+        if lease and lease[1] > now:
+            return lease[0]
+        return self.generate_free_ip(mac=mac, now=now)
+
+    def _record_allocation(self, mac, ip, now=None):
+        if now is None:
+            now = time.time()
+        expiry = now + BOOTP_LEASE_TIMEOUT_INTERNAL
+        old = self.leases.get(mac)
+        if old and old[0] != ip and self.ips_allocated.get(old[0]) == old[1]:
+            self.ips_allocated.pop(old[0], None)
+        self.leases[mac] = (ip, expiry)
+        self.ips_allocated[ip] = expiry
+
+    def gc_allocated_ips(self, now=None):
+        if now is None:
+            now = time.time()
+        expired = [mac for mac, (_ip, to) in self.leases.items() if to <= now]
+        for mac in expired:
+            ip, _to = self.leases.pop(mac)
+            l.info(f"Allocation on {ip} expired")
+        self.ips_allocated.clear()
+        for ip, _expiry in self.leases.values():
+            self.ips_allocated[ip] = _expiry
 
     def encode_bootp_reply(self, request_pkt, client_ip):
         # Basic BOOTP reply
@@ -431,14 +506,37 @@ class BOOTPServer:
             + udp
         )
 
-    def generate_free_ip(self):
+    def generate_free_ip(self, mac=None, now=None):
         network = self._server_int & self._netmask_int
         broadcast = network | (~self._netmask_int & 0xFFFFFFFF)
         low, high = network + 1, broadcast - 1
         if low > high:
             raise BootpPoolExhausted("Empty address pool")
 
-        occupied = {int(ipaddress.IPv4Address(ip)) for ip in self.ips_allocated}
+        if now is None:
+            now = time.time()
+
+        occupied = set()
+        active_lease_ips = set()
+        for other_mac, (ip, expiry) in self.leases.items():
+            try:
+                ip_int = int(ipaddress.IPv4Address(ip))
+            except (ipaddress.AddressValueError, ValueError):
+                continue
+            if not self._allocation_active(expiry, now):
+                continue
+            active_lease_ips.add(ip_int)
+            if mac is None or other_mac != mac:
+                occupied.add(ip_int)
+        for alloc_ip, alloc_expiry in self.ips_allocated.items():
+            try:
+                alloc_int = int(ipaddress.IPv4Address(alloc_ip))
+            except (ipaddress.AddressValueError, ValueError):
+                continue
+            if alloc_int in active_lease_ips:
+                continue
+            if self._allocation_active(alloc_expiry, now):
+                occupied.add(alloc_int)
         occupied.add(self._server_int)
 
         capacity = high - low + 1
@@ -461,7 +559,7 @@ class BOOTPServer:
         raise BootpPoolExhausted("No free address available")
 
 
-def main():
+def main(argv=None):
     import optparse
 
     usage = "Usage: %prog <interface> <PXE boot file>"
@@ -498,10 +596,19 @@ def main():
         help="Output debugging information",
     )
 
-    (options, args) = parser.parse_args()
+    (options, args) = parser.parse_args(argv)
 
     if len(args) != 2:
         parser.print_help()
+        return 1
+
+    try:
+        if options.tftp_server is not None:
+            validate_ipv4(options.tftp_server, "TFTP server")
+        if options.router is not None:
+            validate_ipv4(options.router, "router/gateway")
+    except ValueError as e:
+        sys.stderr.write(f"Configuration error: {e}\n")
         return 1
 
     iface, bootfile = args
@@ -519,6 +626,9 @@ def main():
         server.serve_forever()
     except NotImplementedError as e:
         sys.stderr.write(f"{e}\n")
+        return 1
+    except ValueError as e:
+        sys.stderr.write(f"Configuration error: {e}\n")
         return 1
     except OSError as e:
         code = errno.errorcode.get(e.errno, e.errno)

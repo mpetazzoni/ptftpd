@@ -41,6 +41,9 @@ def _options(**kwargs):
     requested_ip = kwargs.get("requested_ip")
     if requested_ip is not None:
         parts.append(_opt(50, ipaddress.IPv4Address(requested_ip).packed))
+    server_id = kwargs.get("server_id")
+    if server_id is not None:
+        parts.append(_opt(54, ipaddress.IPv4Address(server_id).packed))
     for code, data in kwargs.get("extra", []):
         parts.append(_opt(code, data))
     parts.append(b"\xff")
@@ -60,6 +63,7 @@ def build_dhcp_request(
     options=None,
     bootp_op=1,
     chaddr=None,
+    ciaddr="0.0.0.0",
 ):
     if options is None:
         options = _options(op=op)
@@ -76,7 +80,7 @@ def build_dhcp_request(
         xid,
         0,
         0,
-        b"\x00" * 4,
+        ipaddress.IPv4Address(ciaddr).packed,
         b"\x00" * 4,
         b"\x00" * 4,
         b"\x00" * 4,
@@ -168,11 +172,24 @@ def test_parse_request_uuid2_and_requested_ip():
 
 def test_parse_non_pxe_and_unknown_options():
     pkt_bytes = build_dhcp_request(
-        options=_options(op=1, extra=[(54, b"\x01\x02\x03\x04")])
+        options=_options(op=1, extra=[(55, b"\x01\x02\x03\x04")])
     )
     pkt = DhcpPacket(pkt_bytes)
     assert not pkt.is_pxe_request
-    assert (54, b"\x01\x02\x03\x04") in pkt.unknown_options
+    assert pkt.server_id is None
+    assert (55, b"\x01\x02\x03\x04") in pkt.unknown_options
+
+
+def test_parse_server_id_and_ciaddr():
+    pkt_bytes = build_dhcp_request(
+        op=3,
+        options=_options(op=3, server_id="192.168.1.1"),
+        ciaddr="192.168.1.77",
+    )
+    pkt = DhcpPacket(pkt_bytes)
+    assert pkt.server_id == "192.168.1.1"
+    assert pkt.ciaddr == "192.168.1.77"
+    assert not any(code == 54 for code, _value in pkt.unknown_options)
 
 
 def test_parse_discover_keeps_pxe_false_if_vendor_not_pxe():
@@ -303,6 +320,11 @@ def test_parse_scope_valid_and_tuple():
         int(ipaddress.IPv4Address("192.168.1.100")),
         int(ipaddress.IPv4Address("192.168.1.200")),
     )
+    single = parse_scope("192.168.1.100-192.168.1.100", SERVER_IP, NETMASK)
+    assert single == (
+        int(ipaddress.IPv4Address("192.168.1.100")),
+        int(ipaddress.IPv4Address("192.168.1.100")),
+    )
     assert parse_scope(None, SERVER_IP, NETMASK) is None
     assert parse_scope(("192.168.1.10", "192.168.1.20"), SERVER_IP, NETMASK)[0] == int(
         ipaddress.IPv4Address("192.168.1.10")
@@ -314,13 +336,15 @@ def test_parse_scope_valid_and_tuple():
     [
         "nonsense",
         "192.168.1.100",
-        "192.168.1.100-192.168.1.100",
         "192.168.1.200-192.168.1.100",
         "10.0.0.1-10.0.0.10",
         "192.168.1.0-192.168.1.50",
         "192.168.1.200-192.168.1.255",
         "192.168.1.1-192.168.1.50",
         "192.168.1.100-300.1.1.1",
+        "192.168.1.0-192.168.1.0",
+        "192.168.1.255-192.168.1.255",
+        "192.168.1.1-192.168.1.1",
     ],
 )
 def test_parse_scope_invalid(scope):
@@ -381,10 +405,12 @@ def test_requested_ip_rejected_outside_scope():
         )
     )
     reply = server.handle_dhcp_request(pkt)
-    yiaddr = struct.unpack("!4s", reply[14 + 20 + 8 + 16 :][:4])[0]
-    ip_int = int(ipaddress.IPv4Address(yiaddr))
-    assert server.scope[0] <= ip_int <= server.scope[1]
-    assert str(ipaddress.IPv4Address(yiaddr)) != "192.168.1.99"
+    _dhcp, options, _raw = _reply_options(reply)
+    assert options[53] == b"\x06"
+    assert options[54] == ipaddress.IPv4Address(SERVER_IP).packed
+    assert struct.unpack("!4s", reply[14 + 20 + 8 + 16 :][:4])[0] == b"\x00" * 4
+    assert server.leases == {}
+    assert server.ips_allocated == {}
 
 
 @pytest.mark.parametrize(
@@ -403,40 +429,49 @@ def test_requested_ip_rejected_network_broadcast_server_or_subnet(bad_ip):
         build_dhcp_request(op=3, options=_options(op=3, pxe=True, requested_ip=bad_ip))
     )
     reply = server.handle_dhcp_request(pkt)
-    yiaddr = struct.unpack("!4s", reply[14 + 20 + 8 + 16 :][:4])[0]
-    ip_int = int(ipaddress.IPv4Address(yiaddr))
-    assert server.scope[0] <= ip_int <= server.scope[1]
-    assert str(ipaddress.IPv4Address(yiaddr)) != bad_ip
+    _dhcp, options, _raw = _reply_options(reply)
+    assert options[53] == b"\x06"
+    assert options[54] == ipaddress.IPv4Address(SERVER_IP).packed
+    assert struct.unpack("!4s", reply[14 + 20 + 8 + 16 :][:4])[0] == b"\x00" * 4
+    assert server.leases == {}
+    assert server.ips_allocated == {}
 
 
 def test_requested_ip_occupied_by_other_mac_rejected():
     server = make_server(scope="192.168.1.40-192.168.1.60")
     server.sock = FakeSocket()
+    first_mac = b"\x02\x00\x00\x00\x00\x01"
     first = DhcpPacket(
         build_dhcp_request(
             op=3,
-            mac=b"\x02\x00\x00\x00\x00\x01",
+            mac=first_mac,
             options=_options(op=3, pxe=True, requested_ip="192.168.1.50"),
         )
     )
     reply1 = server.handle_dhcp_request(first)
+    _dhcp1, options1, _raw1 = _reply_options(reply1)
+    assert options1[53] == b"\x05"
     assert (
         struct.unpack("!4s", reply1[14 + 20 + 8 + 16 :][:4])[0]
         == ipaddress.IPv4Address("192.168.1.50").packed
     )
 
+    second_mac = b"\x02\x00\x00\x00\x00\x02"
     second = DhcpPacket(
         build_dhcp_request(
             op=3,
-            mac=b"\x02\x00\x00\x00\x00\x02",
+            mac=second_mac,
             options=_options(op=3, pxe=True, requested_ip="192.168.1.50"),
         )
     )
     reply2 = server.handle_dhcp_request(second)
-    assert (
-        struct.unpack("!4s", reply2[14 + 20 + 8 + 16 :][:4])[0]
-        != ipaddress.IPv4Address("192.168.1.50").packed
-    )
+    _dhcp2, options2, _raw2 = _reply_options(reply2)
+    assert options2[53] == b"\x06"
+    assert options2[54] == ipaddress.IPv4Address(SERVER_IP).packed
+    assert struct.unpack("!4s", reply2[14 + 20 + 8 + 16 :][:4])[0] == b"\x00" * 4
+    # The original lease is untouched and the second MAC got no allocation.
+    assert list(server.leases) == ["02:00:00:00:00:01"]
+    assert server.leases["02:00:00:00:00:01"][0] == "192.168.1.50"
 
 
 def test_scope_exhaustion_graceful():
@@ -512,6 +547,8 @@ def test_requested_ip_without_scope_honored_only_in_subnet():
         )
     )
     reply = server.handle_dhcp_request(pkt)
+    _dhcp, options, _raw = _reply_options(reply)
+    assert options[53] == b"\x05"
     yiaddr = struct.unpack("!4s", reply[14 + 20 + 8 + 16 :][:4])[0]
     assert str(ipaddress.IPv4Address(yiaddr)) == "192.168.1.77"
 
@@ -523,10 +560,9 @@ def test_requested_ip_without_scope_honored_only_in_subnet():
         )
     )
     reply = server.handle_dhcp_request(pkt)
-    yiaddr = struct.unpack("!4s", reply[14 + 20 + 8 + 16 :][:4])[0]
-    ip = str(ipaddress.IPv4Address(yiaddr))
-    assert ip != "10.0.0.5"
-    assert ip.startswith("192.168.1.")
+    _dhcp, options, _raw = _reply_options(reply)
+    assert options[53] == b"\x06"
+    assert struct.unpack("!4s", reply[14 + 20 + 8 + 16 :][:4])[0] == b"\x00" * 4
 
 
 def test_known_mac_with_requested_ip_moves_lease():
@@ -554,6 +590,259 @@ def test_known_mac_with_requested_ip_moves_lease():
     assert server.leases["02:00:00:00:00:15"][0] == acked
     if offered != acked:
         assert offered not in server.ips_allocated
+
+
+def test_server_id_mismatch_ignored_without_allocation():
+    server = make_server(scope="192.168.1.40-192.168.1.60")
+    sock = FakeSocket()
+    server.sock = sock
+    mac = b"\x02\x00\x00\x00\x00\x81"
+
+    discover = DhcpPacket(
+        build_dhcp_request(
+            op=1,
+            mac=mac,
+            options=_options(op=1, pxe=True, server_id="192.168.1.2"),
+        )
+    )
+    assert server.handle_dhcp_request(discover) is None
+    assert server.leases == {}
+    assert server.ips_allocated == {}
+    assert sock.sent == []
+    assert "02:00:00:00:00:81" not in server.known_pxe_clients
+
+    request = DhcpPacket(
+        build_dhcp_request(
+            op=3,
+            mac=mac,
+            options=_options(
+                op=3, pxe=True, requested_ip="192.168.1.45", server_id="192.168.1.2"
+            ),
+        )
+    )
+    assert server.handle_dhcp_request(request) is None
+    assert server.leases == {}
+    assert server.ips_allocated == {}
+    assert sock.sent == []
+
+    matching = DhcpPacket(
+        build_dhcp_request(
+            op=3,
+            mac=mac,
+            options=_options(
+                op=3, pxe=True, requested_ip="192.168.1.45", server_id=SERVER_IP
+            ),
+        )
+    )
+    reply = server.handle_dhcp_request(matching)
+    _dhcp, options, _raw = _reply_options(reply)
+    assert options[53] == b"\x05"
+    assert server.leases["02:00:00:00:00:81"][0] == "192.168.1.45"
+
+
+def test_request_for_other_mac_address_is_naked():
+    server = make_server(scope="192.168.1.40-192.168.1.60")
+    server.sock = FakeSocket()
+    owner = DhcpPacket(
+        build_dhcp_request(
+            op=1,
+            mac=b"\x02\x00\x00\x00\x00\x82",
+            options=_options(op=1, pxe=True),
+        )
+    )
+    offer = server.handle_dhcp_request(owner)
+    offered = str(
+        ipaddress.IPv4Address(struct.unpack("!4s", offer[14 + 20 + 8 + 16 :][:4])[0])
+    )
+
+    thief = DhcpPacket(
+        build_dhcp_request(
+            op=3,
+            mac=b"\x02\x00\x00\x00\x00\x83",
+            options=_options(op=3, pxe=True, requested_ip=offered),
+        )
+    )
+    reply = server.handle_dhcp_request(thief)
+    _dhcp, options, _raw = _reply_options(reply)
+    assert options[53] == b"\x06"
+    assert options[54] == ipaddress.IPv4Address(SERVER_IP).packed
+    assert struct.unpack("!4s", reply[14 + 20 + 8 + 16 :][:4])[0] == b"\x00" * 4
+    assert server.leases["02:00:00:00:00:82"][0] == offered
+    assert "02:00:00:00:00:83" not in server.leases
+
+
+def test_valid_renew_acked_and_single_address_pool():
+    server = make_server(scope="192.168.1.50-192.168.1.50")
+    sock = FakeSocket()
+    server.sock = sock
+    mac = b"\x02\x00\x00\x00\x00\x84"
+
+    discover = DhcpPacket(
+        build_dhcp_request(op=1, mac=mac, options=_options(op=1, pxe=True))
+    )
+    offer = server.handle_dhcp_request(discover)
+    assert (
+        struct.unpack("!4s", offer[14 + 20 + 8 + 16 :][:4])[0]
+        == ipaddress.IPv4Address("192.168.1.50").packed
+    )
+
+    # Renew with option 50 for the assigned address.
+    renew = DhcpPacket(
+        build_dhcp_request(
+            op=3,
+            mac=mac,
+            options=_options(op=3, pxe=True, requested_ip="192.168.1.50"),
+        )
+    )
+    ack = server.handle_dhcp_request(renew)
+    _dhcp, options, _raw = _reply_options(ack)
+    assert options[53] == b"\x05"
+    assert (
+        struct.unpack("!4s", ack[14 + 20 + 8 + 16 :][:4])[0]
+        == ipaddress.IPv4Address("192.168.1.50").packed
+    )
+
+    # Renew with ciaddr only (RFC 2131 RENEWING state) is also ACKed.
+    ciaddr_renew = DhcpPacket(
+        build_dhcp_request(
+            op=3,
+            mac=mac,
+            options=_options(op=3, pxe=True),
+            ciaddr="192.168.1.50",
+        )
+    )
+    ack = server.handle_dhcp_request(ciaddr_renew)
+    _dhcp, options, _raw = _reply_options(ack)
+    assert options[53] == b"\x05"
+
+    # A second client cannot get an address from the single-address pool.
+    other = DhcpPacket(
+        build_dhcp_request(
+            op=1,
+            mac=b"\x02\x00\x00\x00\x00\x85",
+            options=_options(op=1, pxe=True),
+        )
+    )
+    assert server.handle_dhcp_request(other) is None
+
+    # A request outside the single-address scope is NAKed.
+    outside = DhcpPacket(
+        build_dhcp_request(
+            op=3,
+            mac=b"\x02\x00\x00\x00\x00\x86",
+            options=_options(op=3, pxe=True, requested_ip="192.168.1.51"),
+        )
+    )
+    reply = server.handle_dhcp_request(outside)
+    _dhcp, options, _raw = _reply_options(reply)
+    assert options[53] == b"\x06"
+
+
+def test_known_pxe_clients_pruned_by_time(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(dhcpserver.time, "time", lambda: clock[0])
+    server = make_server(scope="192.168.1.10-192.168.1.20", accept_known_clients=True)
+    server.sock = FakeSocket()
+    mac = b"\x02\x00\x00\x00\x00\x91"
+    mac_str = "02:00:00:00:00:91"
+    pxe = DhcpPacket(
+        build_dhcp_request(op=1, mac=mac, options=_options(op=1, pxe=True))
+    )
+    assert server.handle_dhcp_request(pxe) is not None
+    assert mac_str in server.known_pxe_clients
+
+    clock[0] = 1000.0 + dhcpserver.DHCP_KNOWN_CLIENT_TIMEOUT + 1
+    server.gc_allocated_ips()
+    assert mac_str not in server.known_pxe_clients
+    assert mac_str not in server._known_pxe_client_expiry
+
+    # After expiry, a non-PXE request from that MAC is ignored again.
+    clock[0] += 1
+    non_pxe = DhcpPacket(build_dhcp_request(op=3, mac=mac, options=_options(op=3)))
+    assert server.handle_dhcp_request(non_pxe) is None
+
+
+def test_known_pxe_clients_pruned_before_known_client_check(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(dhcpserver.time, "time", lambda: clock[0])
+    server = make_server(scope="192.168.1.10-192.168.1.20", accept_known_clients=True)
+    server.sock = FakeSocket()
+    mac = b"\x02\x00\x00\x00\x00\x92"
+    mac_str = "02:00:00:00:00:92"
+    pxe = DhcpPacket(
+        build_dhcp_request(op=1, mac=mac, options=_options(op=1, pxe=True))
+    )
+    server.handle_dhcp_request(pxe)
+    assert mac_str in server.known_pxe_clients
+
+    clock[0] = 1000.0 + dhcpserver.DHCP_KNOWN_CLIENT_TIMEOUT + 1
+    non_pxe = DhcpPacket(build_dhcp_request(op=3, mac=mac, options=_options(op=3)))
+    assert server.handle_dhcp_request(non_pxe) is None
+    assert mac_str not in server.known_pxe_clients
+
+
+def test_serve_forever_survives_bad_packets_and_errors(monkeypatch):
+    server = make_server(scope="192.168.1.10-192.168.1.20")
+    valid = build_dhcp_request(op=1, options=_options(op=1, pxe=True))
+    packets = [b"short", valid, valid]
+
+    class ScriptedSocket:
+        def __init__(self):
+            self.sent = []
+
+        def recv(self, _size):
+            if not packets:
+                raise KeyboardInterrupt()
+            return packets.pop(0)
+
+        def send(self, data):
+            self.sent.append(data)
+
+    sock = ScriptedSocket()
+    server.sock = sock
+    original = server.handle_dhcp_request
+    calls = {"count": 0}
+
+    def flaky_handle(pkt):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("boom")
+        return original(pkt)
+
+    server.handle_dhcp_request = flaky_handle
+    with pytest.raises(KeyboardInterrupt):
+        server.serve_forever()
+    assert calls["count"] == 2
+    assert len(sock.sent) == 1
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"tftp_server": "not-an-ip"},
+        {"router": "192.168.1.999"},
+        {"name_servers": ["1.1.1.1", "bad"]},
+        {"ip": "not-an-ip"},
+        {"netmask": "bad-mask"},
+    ],
+)
+def test_server_init_rejects_invalid_ip_configuration(kwargs):
+    with pytest.raises(ValueError):
+        make_server(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-t", "bad", "eth0", "pxelinux.0"],
+        ["-g", "300.1.1.1", "eth0", "pxelinux.0"],
+        ["-n", "not-an-ip", "eth0", "pxelinux.0"],
+    ],
+)
+def test_main_rejects_invalid_ip_options(argv, capsys):
+    assert dhcpserver.main(argv) == 1
+    err = capsys.readouterr().err
+    assert "Configuration error" in err
 
 
 def test_manual_ips_allocated_blocks_generation():

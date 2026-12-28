@@ -31,6 +31,7 @@ from dhcp_wire import (
     BOOTP_REPLY,
     DHCP_ACK,
     DHCP_DISCOVER,
+    DHCP_NAK,
     DHCP_OFFER,
     DHCP_OPTION_DNS,
     DHCP_OPTION_LEASE_TIME,
@@ -169,7 +170,24 @@ def test_dhcpd_discover_request_lease_and_filtering(veth_network, start_process)
         assert repeat_offer is not None
         assert repeat_offer["yiaddr"] == offered
 
-        # A requested IP outside the scope is not honored.
+        # A valid renew of the same lease is ACKed.
+        sock.drain()
+        renew_xid = 0x11223349
+        sock.send(
+            build_dhcp_frame(
+                client_mac,
+                renew_xid,
+                op=DHCP_REQUEST,
+                pxe=True,
+                requested_ip=offered,
+            )
+        )
+        renew_ack = _find_reply(sock, renew_xid, DHCP_ACK)
+        assert renew_ack is not None, "no DHCPACK for renew"
+        _assert_dhcp_reply_common(renew_ack, veth_network, renew_xid, client_mac)
+        assert renew_ack["yiaddr"] == offered
+
+        # A REQUEST for an address outside the scope gets a DHCPNAK.
         other_mac = b"\x02\xaa\x00\x00\x00\x02"
         sock.drain()
         out_of_scope_xid = 0x11223347
@@ -182,11 +200,96 @@ def test_dhcpd_discover_request_lease_and_filtering(veth_network, start_process)
                 requested_ip="10.23.45.200",
             )
         )
-        other_ack = _find_reply(sock, out_of_scope_xid, DHCP_ACK)
-        assert other_ack is not None
-        _assert_dhcp_reply_common(other_ack, veth_network, out_of_scope_xid, other_mac)
-        assert other_ack["yiaddr"] != "10.23.45.200"
-        assert SCOPE_LOW <= _ip_int(other_ack["yiaddr"]) <= SCOPE_HIGH
+        nak = _find_reply(sock, out_of_scope_xid, DHCP_NAK)
+        assert nak is not None, "no DHCPNAK for out-of-scope request"
+        _assert_dhcp_reply_common(nak, veth_network, out_of_scope_xid, other_mac)
+        assert nak["yiaddr"] == "0.0.0.0"
+        assert nak["options"][DHCP_OPTION_OP] == bytes([DHCP_NAK])
+        assert nak["options"][DHCP_OPTION_SERVER_ID] == server_ip_bytes
+
+        # A REQUEST for another client's leased address gets a DHCPNAK.
+        thief_mac = b"\x02\xaa\x00\x00\x00\x04"
+        sock.drain()
+        other_lease_xid = 0x1122334A
+        sock.send(
+            build_dhcp_frame(
+                thief_mac,
+                other_lease_xid,
+                op=DHCP_REQUEST,
+                pxe=True,
+                requested_ip=offered,
+            )
+        )
+        nak = _find_reply(sock, other_lease_xid, DHCP_NAK)
+        assert nak is not None, "no DHCPNAK for another client's address"
+        _assert_dhcp_reply_common(nak, veth_network, other_lease_xid, thief_mac)
+        assert nak["yiaddr"] == "0.0.0.0"
+        assert nak["options"][DHCP_OPTION_SERVER_ID] == server_ip_bytes
+
+        # Requests addressed to another server identifier are ignored and do
+        # not reserve an address.
+        other_server_mac = b"\x02\xaa\x00\x00\x00\x05"
+        sock.drain()
+        wrong_server_xid = 0x1122334B
+        sock.send(
+            build_dhcp_frame(
+                other_server_mac,
+                wrong_server_xid,
+                op=DHCP_REQUEST,
+                pxe=True,
+                requested_ip="10.23.45.111",
+                extra_options=[
+                    (
+                        DHCP_OPTION_SERVER_ID,
+                        socket.inet_aton("10.23.45.254"),
+                    )
+                ],
+            )
+        )
+        assert _find_reply(sock, wrong_server_xid, timeout=0.7) is None
+
+        sock.drain()
+        wrong_server_discover_xid = 0x1122334C
+        sock.send(
+            build_dhcp_frame(
+                other_server_mac,
+                wrong_server_discover_xid,
+                op=DHCP_DISCOVER,
+                pxe=True,
+                extra_options=[
+                    (
+                        DHCP_OPTION_SERVER_ID,
+                        socket.inet_aton("10.23.45.254"),
+                    )
+                ],
+            )
+        )
+        assert _find_reply(sock, wrong_server_discover_xid, timeout=0.7) is None
+
+        # The ignored request did not reserve .111: a fresh client requesting
+        # it from this server gets it ACKed.
+        fresh_mac = b"\x02\xaa\x00\x00\x00\x06"
+        sock.drain()
+        fresh_xid = 0x1122334D
+        sock.send(
+            build_dhcp_frame(
+                fresh_mac,
+                fresh_xid,
+                op=DHCP_REQUEST,
+                pxe=True,
+                requested_ip="10.23.45.111",
+                extra_options=[
+                    (
+                        DHCP_OPTION_SERVER_ID,
+                        server_ip_bytes,
+                    )
+                ],
+            )
+        )
+        fresh_ack = _find_reply(sock, fresh_xid, DHCP_ACK)
+        assert fresh_ack is not None, "no DHCPACK for address requested from us"
+        _assert_dhcp_reply_common(fresh_ack, veth_network, fresh_xid, fresh_mac)
+        assert fresh_ack["yiaddr"] == "10.23.45.111"
 
         # A non-PXE client is ignored by default.
         non_pxe_mac = b"\x02\xaa\x00\x00\x00\x03"
@@ -276,6 +379,23 @@ def test_bootpd_bootpreply(veth_network, start_process):
         options = reply["options"]
         assert options[DHCP_OPTION_SUBNET] == socket.inet_aton(veth_network.netmask)
         assert options[DHCP_OPTION_ROUTER] == socket.inet_aton(veth_network.server_ip)
+
+        # A retransmission from the same MAC reuses its address.
+        sock.drain()
+        repeat_xid = 0x1234ABCE
+        sock.send(build_bootp_frame(client_mac, repeat_xid))
+        repeat = _find_reply(sock, repeat_xid, None, timeout=3.0)
+        assert repeat is not None
+        assert repeat["yiaddr"] == assigned
+
+        # A different MAC gets a different address.
+        other_mac = b"\x02\xcc\x00\x00\x00\x02"
+        sock.drain()
+        other_xid = 0x1234ABCF
+        sock.send(build_bootp_frame(other_mac, other_xid))
+        other = _find_reply(sock, other_xid, None, timeout=3.0)
+        assert other is not None
+        assert other["yiaddr"] != assigned
 
 
 def test_pxed_pxe_dhcp_then_tftp(veth_network, start_process, tmp_path):
