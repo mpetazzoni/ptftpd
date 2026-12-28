@@ -1,4 +1,4 @@
-.TH BOOTPD 1 "2009 Jul 21"
+.TH BOOTPD 1 "2026 Dec 28"
 .SH NAME
 bootpd \- A minimalistic, pure-Python BOOTP server.
 .SH SYNOPSIS
@@ -7,10 +7,10 @@ bootpd \- A minimalistic, pure-Python BOOTP server.
 [options] <iface> <PXE boot filename>
 .SH DESCRIPTION
 .B bootpd
-is a minimalistic BOOTP server written in Python and designed to work in
+is a minimalistic BOOTP server written in Python 3 and designed to work in
 conjunction with
 .BR ptftpd "(1)"
-from the Python TFTP tool suite. It fully complies to the BOOTP specification
+from the pTFTPd tool suite. It fully complies to the BOOTP specification
 as defined in RFC951, and also supports BOOTP options defined in RFC1497.
 .PP
 It is extremely similar to
@@ -23,6 +23,9 @@ also indicates to the BOOTP clients which file they should use to boot (the PXE
 boot filename). This is very useful when running
 .B bootpd
 alongside a TFTP server capable of serving this file to the client.
+.PP
+.B bootpd
+uses raw sockets and Linux interface ioctls, and therefore only runs on Linux.
 .SH OPTIONS
 .TP 15
 \-h, \-\-help
@@ -44,7 +47,8 @@ Output information messages.
 dhcpd(1), ptftpd(1), pxed(1)
 .SH AUTHORS
 .B bootpd
-was contributed by Maxime Ripard <maxime.ripard@anandra.org>, based on the work of David Anderson <dave@natulte.net> on
+was contributed by Maxime Ripard <maxime.ripard@anandra.org>, based on the work
+of David Anderson <dave@natulte.net> on
 .BR dhcpd "(1)."
 .PP
 It is maintained by Maxime Petazzoni <maxime.petazzoni@bulix.org>. See the

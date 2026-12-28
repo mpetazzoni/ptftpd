@@ -1,4 +1,4 @@
-.TH PXED 1 "2009 Jul 21"
+.TH PXED 1 "2026 Dec 28"
 .SH NAME
 pxed \- A complete PXE boot solution.
 .SH SYNOPSIS
@@ -7,19 +7,23 @@ pxed \- A complete PXE boot solution.
 [options] <iface> <TFTP root> <PXE boot filename>
 .SH DESCRIPTION
 .B pxed
-is a complete, pure-Python PXE solution to boot PXE clients with DHCP and TFTP.
-It is a simple wrapper around the
+is a complete, pure-Python PXE solution written in Python 3 to boot PXE
+clients with DHCP and TFTP. It is a simple wrapper around the
 .BR dhcpd "(1)"
 and
 .BR ptftpd "(1)"
-servers from the Python TFTP tool suite.
+servers from the pTFTPd tool suite.
 .PP
 Options and arguments for
 .B pxed
 are very similar to
 .BR dhcpd "(1)"
-with the addition of the TFTP root which is passed to the TFTP server thread running
+with the addition of the TFTP root which is passed to the TFTP server thread
+running
 .BR ptftpd "(1)."
+.PP
+.B pxed
+uses raw sockets and Linux interface ioctls, and therefore only runs on Linux.
 .SH OPTIONS
 .TP 15
 \-h, \-\-help
@@ -29,10 +33,28 @@ help, options and usage.
 .TP
 \-r, \-\-rfc1350
 Forces the TFTP server to run in strict RFC1350 mode. Disables all TFTP
-extensions from RFC2347, RFC2348 and RFC2349.
+extensions from RFC2347, RFC2348, RFC2349 and RFC7440.
 .TP
 .RB \-g " ROUTER", " " \-\-gateway= "ROUTER"
-Specify the IP address of the default gateway for the BOOTP clients.
+Specify the IP address of the default gateway for the DHCP clients.
+.TP
+.RB \-s " START\-END", " " \-\-scope= "START\-END"
+Restrict the pool of addresses offered to clients to the inclusive range
+.IR START \- END
+(for example 192.168.1.100\-192.168.1.199). Addresses in the range must be
+on the same subnet as the listening interface.
+.TP
+\-a, \-\-answer-all-dhcp-requests
+Answer all DHCP requests instead of only PXE client requests.
+.TP
+.RB \-n " NAME_SERVER", " " \-\-name-servers= "NAME_SERVER"
+Provide the given DNS server address to DHCP clients. The option may be
+repeated up to three times.
+.TP
+\-\-accept-known-clients
+Only answer DHCP requests from clients whose MAC address is already known to
+the server. Leases are tracked per client MAC address, so a known client is
+offered the same address for the life of its lease.
 .TP
 \-v, \-\-verbose
 Be verbose. Output information messages.
@@ -43,6 +65,6 @@ Be even more verbose. Output debugging information.
 dhcpd(1), ptftpd(1)
 .SH AUTHORS
 .B pxed
-was contributed David Anderson <dave@natulte.net>, and is maintained by Maxime
-Petazzoni <maxime.petazzoni@bulix.org>. See the AUTHORS file for more
+was contributed by David Anderson <dave@natulte.net>, and is maintained by
+Maxime Petazzoni <maxime.petazzoni@bulix.org>. See the AUTHORS file for more
 information.
