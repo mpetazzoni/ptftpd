@@ -1,0 +1,12 @@
+#!/usr/bin/make -f
+
+export HATCH_METADATA_CLASSIFIERS_NO_VERIFY = 1
+export PYBUILD_TEST_PYTEST = 1
+export PYBUILD_BEFORE_TEST = cp -r {dir}/bin {build_dir}/
+export PYBUILD_AFTER_TEST = rm -rf {build_dir}/bin
+
+%:
+	dh $@ --buildsystem=pybuild
+
+override_dh_installchangelogs:
+	dh_installchangelogs CHANGELOG.rst

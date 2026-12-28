@@ -1,0 +1,51 @@
+#!/bin/sh
+# This file is part of pTFTPd.
+#
+# pTFTPd is free software: you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# pTFTPd is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with pTFTPd.  If not, see <http://www.gnu.org/licenses/>.
+
+set -eu
+cd /
+
+python3 - <<'PY'
+import ptftplib
+from ptftplib import TFTPClient, TFTPServer
+from ptftplib.version import version
+
+print(f"ptftplib {version} from {ptftplib.__file__}")
+PY
+
+for cmd in ptftpd ptftp dhcpd bootpd pxed; do
+    command -v "$cmd" >/dev/null
+    "$cmd" --help >/dev/null
+    echo "$cmd --help ok"
+done
+
+for page in ptftpd ptftp dhcpd bootpd pxed; do
+    if [ ! -f "/usr/share/man/man1/${page}.1.gz" ] && \
+       [ ! -f "/usr/share/man/man1/${page}.1" ]; then
+        echo "missing man page: ${page}" >&2
+        exit 1
+    fi
+done
+echo "man pages ok"
+
+if [ ! -d /usr/lib/python3/dist-packages/ptftplib ]; then
+    echo "missing ptftplib package directory" >&2
+    exit 1
+fi
+ls -d /usr/lib/python3/dist-packages/ptftpd-*.dist-info >/dev/null 2>&1 || {
+    echo "missing dist-info metadata" >&2
+    exit 1
+}
+echo "smoke test ok"

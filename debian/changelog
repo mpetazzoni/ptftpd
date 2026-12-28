@@ -1,0 +1,69 @@
+ptftpd (2.0.0-1) unstable; urgency=medium
+
+  * New upstream release 2.0.0: rewritten TFTP server/client state machine,
+    public ptftplib library API, DHCP scopes and MAC-based leases, and
+    container integration tests.
+  * Restore and modernize Debian packaging:
+    - use debhelper 13 with dh-python and pybuild-plugin-pyproject
+    - switch to source format 3.0 (quilt) and Rules-Requires-Root: no
+    - split into ptftpd (CLI tools and man pages) and python3-ptftplib
+    - add DEP-5 copyright, watch file and autopkgtest smoke test
+  * Run the pytest suite during the package build.
+
+ -- Maxime Petazzoni <maxime.petazzoni@bulix.org>  Mon, 28 Dec 2026 15:21:21 -0500
+
+ptftpd (1.2) unstable; urgency=low
+
+  * New upstream version 1.2.
+  * Protocol state machine fix for WRQ request handling in TFTP server.
+
+ -- Maxime Petazzoni <maxime.petazzoni@bulix.org>  Tue, 11 Oct 2016 17:52:50 -0700
+
+ptftpd (1.0.2) unstable; urgency=low
+
+  * New upstream version 1.0.2.
+  * Have the TFTP server bind to a specific interface instead of all.
+
+ -- Maxime Petazzoni <maxime.petazzoni@bulix.org>  Tue, 25 Dec 2012 22:26:12 +0100
+
+ptftpd (1.0.1) unstable; urgency=low
+
+  * New upstream version 1.0.1.
+  * Ignore duplicate N-1 ACK packets that can happen when
+    network packets are duplicated/resent (fixes some U-Boot TFTP
+    problems).
+
+ -- Maxime Petazzoni <maxime.petazzoni@bulix.org>  Mon, 08 Feb 2010 14:33:23 +0100
+
+ptftpd (1.0) unstable; urgency=low
+
+  * New major upstream version, 1.0.
+
+ -- Maxime Petazzoni <maxime.petazzoni@bulix.org>  Fri, 22 Jul 2009 23:53:27 +0200
+
+ptftpd (0.2) unstable; urgency=low
+
+  * Remove the .py extension from the Python executables.
+  * New upstream version (0.2), including man pages.
+
+ -- Maxime Petazzoni <maxime.petazzoni@bulix.org>  Fri, 16 Jul 2009 11:45:49 +0200
+
+ptftpd (0.1.3) unstable; urgency=low
+
+  * Use two distinct packages, one for the python module and one for the CLI
+    tools.
+
+ -- Maxime Petazzoni <maxime.petazzoni@bulix.org>  Fri, 10 Jul 2009 23:38:52 +0200
+
+ptftpd (0.1.2) unstable; urgency=low
+
+  * Upstream changes (code reorg)
+  * Debian packaging fixes
+
+ -- Maxime Petazzoni <maxime.petazzoni@bulix.org>  Fri, 10 Jul 2009 19:11:17 +0200
+
+ptftpd (0.1.1) unstable; urgency=low
+
+  * Initial release
+
+ -- Marc Poulhiès <dkm@kataplop.net>  Thu, 09 Jul 2009 17:36:18 +0200

@@ -1,0 +1,42 @@
+Source: ptftpd
+Section: net
+Priority: optional
+Maintainer: Maxime Petazzoni <maxime.petazzoni@bulix.org>
+Build-Depends: debhelper-compat (= 13),
+               dh-sequence-python3,
+               pybuild-plugin-pyproject,
+               python3-all,
+               python3-hatchling (>= 1.26),
+               python3-pytest <!nocheck>,
+Standards-Version: 4.7.4.1
+Rules-Requires-Root: no
+X-Python3-Version: >= 3.11
+Homepage: https://github.com/mpetazzoni/ptftpd
+Vcs-Git: https://github.com/mpetazzoni/ptftpd.git
+Vcs-Browser: https://github.com/mpetazzoni/ptftpd
+
+Package: ptftpd
+Architecture: all
+Depends: python3-ptftplib (= ${binary:Version}),
+         ${python3:Depends},
+         ${misc:Depends},
+Description: pure-Python TFTP and PXE tool suite
+ pTFTPd is a pure-Python TFTP and network boot suite. It provides a TFTP
+ server and interactive client compliant with RFC 1350, with support for
+ the option extension (RFC 2347), block size (RFC 2348), timeout and
+ transfer size (RFC 2349) and window size (RFC 7440) options, plus a
+ minimal DHCP server, a BOOTP server and a combined PXE server.
+ .
+ This package contains the ptftpd, ptftp, dhcpd, bootpd and pxed
+ command-line tools and their manual pages.
+
+Package: python3-ptftplib
+Architecture: all
+Section: python
+Depends: ${python3:Depends},
+         ${misc:Depends},
+Description: pure-Python TFTP and PXE library
+ pTFTPd is a pure-Python TFTP and network boot suite. This package
+ provides the ptftplib library with the TFTP server and client classes,
+ transfer result types, protocol helpers and DHCP, BOOTP and PXE
+ server implementations used by the pTFTPd command-line tools.
