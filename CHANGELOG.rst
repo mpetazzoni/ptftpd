@@ -1,6 +1,40 @@
 Changelog
 =========
 
+2.1.0 (2026-12-28)
+------------------
+
+Added
+^^^^^
+
+- Modern Debian/Ubuntu packaging (``python3-ptftplib`` and ``ptftpd`` ``.deb``
+  packages), containerized build/lintian/smoke-test script
+  (``scripts/build-debs.sh``), CI workflow and automatic ``.deb`` release
+  assets (#40).
+- ``--timeout`` option on ``ptftp`` and ``--timeout`` / ``--stale-timeout``
+  options on ``ptftpd`` (#41).
+
+Changed
+^^^^^^^
+
+- Replaced ``UDPServer`` in ``TFTPServer`` with a non-blocking ``selectors``
+  event loop featuring an outbound send queue and timer-scheduled maintenance
+  (#41).
+- Raised the default LAN windowsize to 16 and disabled client post-download
+  dally by default (opt-in via ``dally_timeout`` / ``--dally-timeout``) (#41).
+- Configured UDP ``SO_RCVBUF``/``SO_SNDBUF`` socket buffers and a 512 KiB
+  server window byte cap (#41).
+- Vectorized netascii decoding with ``bytes.replace`` and reduced buffer copies
+  in receive, send and memory transfer paths (#41).
+
+Fixed
+^^^^^
+
+- Merge partial client options over defaults so ``-b`` preserves the default
+  windowsize (#41).
+- Scale default ``stale_timeout`` safely with server timeout and retry
+  configuration (#41).
+
 2.0.0 (2026-12-28)
 ------------------
 
