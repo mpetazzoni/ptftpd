@@ -28,6 +28,7 @@ number wraparound is always performed as required by RFC1350.
 """
 
 import re
+import socket
 import struct
 
 from . import notify
@@ -154,6 +155,59 @@ TFTP_WINDOWSIZE_MAX = 65535
 # 2^15 also preserves unambiguous 16-bit block-number comparisons between
 # in-flight packets and duplicate/future ACK classification.
 TFTP_WINDOWSIZE_CAP = 64
+
+# Maximum total in-flight bytes in a single negotiated window on the server.
+# Keeps blksize <= 8192 at up to 64 blocks while preventing large block sizes
+# (such as 65464) from bursting multi-megabyte windows.
+TFTP_WINDOW_BYTES_CAP = 512 * 1024
+
+# Target UDP socket buffer sizes and fallback steps for client and server.
+TFTP_CLIENT_SOCKET_BUF_SIZE = 1024 * 1024
+TFTP_CLIENT_SOCKET_BUF_FALLBACKS = (1024 * 1024, 512 * 1024, 256 * 1024)
+TFTP_SERVER_SOCKET_BUF_SIZE = 4 * 1024 * 1024
+TFTP_SERVER_SOCKET_BUF_FALLBACKS = (
+    4 * 1024 * 1024,
+    2 * 1024 * 1024,
+    1024 * 1024,
+    512 * 1024,
+)
+
+
+def configure_udp_socket_buffers(sock, target_bytes, fallbacks=None):
+    """Attempt to raise SO_RCVBUF and SO_SNDBUF on a UDP socket.
+
+    Inspects the current OS buffer size for each direction and never shrinks
+    below it.  Steps down through ``target_bytes`` and ``fallbacks`` on
+    OSError and ignores failures when the OS refuses all larger sizes.
+    """
+    candidates = [int(target_bytes)]
+    if fallbacks:
+        for size in fallbacks:
+            size = int(size)
+            if size not in candidates:
+                candidates.append(size)
+
+    applied = {}
+    for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            current = sock.getsockopt(socket.SOL_SOCKET, opt)
+        except OSError:
+            current = 0
+        final_size = current
+        for size in candidates:
+            if size <= current:
+                continue
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, opt, size)
+                try:
+                    final_size = sock.getsockopt(socket.SOL_SOCKET, opt)
+                except OSError:
+                    final_size = size
+                break
+            except OSError:
+                continue
+        applied[opt] = final_size
+    return applied
 
 
 def octet_to_netascii(data):

@@ -1173,3 +1173,72 @@ def test_negotiated_timeout_prevents_premature_stale_purge(running_server, tmp_p
         assert num == 2 and chunk == b"89"
         peer.send(TFTPHelper.createACK(2))
     assert wait_until(lambda: not srv.client_registry)
+
+
+def test_windowsize_clamped_by_byte_budget(running_server, tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "file.bin").write_bytes(b"hello")
+    monkeypatch.setattr(tftpserver, "get_max_udp_datagram_size", lambda: 65507)
+    srv = running_server(root)
+
+    # blksize=65464 -> 512 KiB // 65464 == 8 blocks max.
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ(
+                "file.bin",
+                "octet",
+                {
+                    proto.TFTP_OPTION_BLKSIZE: 65464,
+                    proto.TFTP_OPTION_WINDOWSIZE: 64,
+                },
+            )
+        )
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        oack = TFTPHelper.parseOACK(data[2:])
+        assert oack[proto.TFTP_OPTION_BLKSIZE] == "65464"
+        assert oack[proto.TFTP_OPTION_WINDOWSIZE] == "8"
+        peer.send(TFTPHelper.createERROR(proto.ERROR_UNDEF, "done"))
+
+    # blksize=8192 -> 512 KiB // 8192 == 64 blocks (full cap allowed).
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ(
+                "file.bin",
+                "octet",
+                {
+                    proto.TFTP_OPTION_BLKSIZE: 8192,
+                    proto.TFTP_OPTION_WINDOWSIZE: 64,
+                },
+            )
+        )
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        oack = TFTPHelper.parseOACK(data[2:])
+        assert oack[proto.TFTP_OPTION_BLKSIZE] == "8192"
+        assert oack[proto.TFTP_OPTION_WINDOWSIZE] == "64"
+        peer.send(TFTPHelper.createERROR(proto.ERROR_UNDEF, "done"))
+
+    # Same byte budget applies to WRQ uploads.
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createWRQ(
+                "up-budget.bin",
+                "octet",
+                {
+                    proto.TFTP_OPTION_BLKSIZE: 65464,
+                    proto.TFTP_OPTION_WINDOWSIZE: 64,
+                },
+            )
+        )
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        oack = TFTPHelper.parseOACK(data[2:])
+        assert oack[proto.TFTP_OPTION_BLKSIZE] == "65464"
+        assert oack[proto.TFTP_OPTION_WINDOWSIZE] == "8"
+        peer.send(TFTPHelper.createERROR(proto.ERROR_UNDEF, "done"))
+    assert wait_until(lambda: not srv.client_registry)

@@ -514,13 +514,18 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
             )
             parsed[proto.TFTP_OPTION_BLKSIZE] = max_blksize
 
-        if parsed[proto.TFTP_OPTION_WINDOWSIZE] > proto.TFTP_WINDOWSIZE_CAP:
+        blksize = parsed[proto.TFTP_OPTION_BLKSIZE]
+        max_windowsize = min(
+            proto.TFTP_WINDOWSIZE_CAP,
+            max(1, proto.TFTP_WINDOW_BYTES_CAP // blksize),
+        )
+        if parsed[proto.TFTP_OPTION_WINDOWSIZE] > max_windowsize:
             l.info(
                 "Restricting window size from %d to %d to bound memory use.",
                 parsed[proto.TFTP_OPTION_WINDOWSIZE],
-                proto.TFTP_WINDOWSIZE_CAP,
+                max_windowsize,
             )
-            parsed[proto.TFTP_OPTION_WINDOWSIZE] = proto.TFTP_WINDOWSIZE_CAP
+            parsed[proto.TFTP_OPTION_WINDOWSIZE] = max_windowsize
 
         peer_state.set_opts(parsed)
 
@@ -1088,6 +1093,11 @@ class TFTPServer:
 
         self.ip, self.netmask = get_ip_config_for_iface(self.iface)
         self.server = _TFTPServerSocketServer((self.ip, port), TFTPServerHandler)
+        proto.configure_udp_socket_buffers(
+            self.server.socket,
+            proto.TFTP_SERVER_SOCKET_BUF_SIZE,
+            proto.TFTP_SERVER_SOCKET_BUF_FALLBACKS,
+        )
         self.server.root = self.root
         self.server.strict_rfc1350 = self.strict_rfc1350
         self.server.clients = self.client_registry

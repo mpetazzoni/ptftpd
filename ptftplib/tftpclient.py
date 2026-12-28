@@ -173,6 +173,11 @@ class UDPMessageSocket:
 
     def __init__(self):
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        proto.configure_udp_socket_buffers(
+            self._sock,
+            proto.TFTP_CLIENT_SOCKET_BUF_SIZE,
+            proto.TFTP_CLIENT_SOCKET_BUF_FALLBACKS,
+        )
         self.reset()
 
     @property
