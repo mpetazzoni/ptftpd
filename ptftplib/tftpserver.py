@@ -32,6 +32,7 @@ wraparound is always performed as required by RFC1350.
 """
 
 import argparse
+import collections
 import errno
 import io
 import logging
@@ -39,6 +40,7 @@ import math
 import os
 import re
 import secrets
+import selectors
 import socket
 import socketserver
 import stat
@@ -70,6 +72,12 @@ _MAX_UDP_PAYLOAD = 65507
 # When we can't figure out the UDP datagram size with sysctl, this is a
 # reasonable default we can use to keep things going.
 _DEFAULT_UDP_DATAGRAM_SIZE = _MAX_UDP_PAYLOAD
+
+# Bounded datagram read batch per selector iteration and outbound send queue cap.
+_MAX_READ_BATCH = 64
+_MAX_SEND_QUEUE = 4096
+_SOCK_KEY = "udp"
+_WAKE_KEY = "wake"
 
 
 class TFTPServerConfigurationError(Exception):
@@ -204,9 +212,24 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
     """
     The request handler for the TFTP protocol.
 
-    Each TFTP packet is sent as its own UDP datagram via socket.sendto();
-    nothing is buffered until finish().
+    Each TFTP packet is sent as its own UDP datagram; nothing is buffered
+    until finish().
     """
+
+    @classmethod
+    def create_dispatcher(cls, server):
+        """Create a single reusable handler instance for the event loop."""
+        handler = cls.__new__(cls)
+        handler.server = server
+        handler.socket = server.socket
+        handler.client_address = None
+        handler.request = None
+        return handler
+
+    def handle_datagram(self, request, client_address):
+        """Dispatch a single incoming UDP datagram without allocating a handler."""
+        self.client_address = client_address
+        self._dispatch(request)
 
     def handle(self):
         """
@@ -215,7 +238,7 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         """
         request = self.request
         if isinstance(request, tuple):
-            # UDPServer passes (data, socket) to the handler.
+            # Compatibility with socketserver.UDPServer (data, socket) tuples.
             request, sock = request
             self.socket = sock
         else:
@@ -224,7 +247,9 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
             request = bytes(request)
         elif not isinstance(request, bytes):
             request = bytes(request or b"")
+        self._dispatch(request)
 
+    def _dispatch(self, request):
         try:
             opcode = proto.TFTPHelper.get_opcode(request)
         except SyntaxError:
@@ -278,12 +303,20 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
             elif isinstance(current, (list, tuple)):
                 packets.extend(pkt for pkt in current if pkt)
                 current = None
-            elif isinstance(current, (bytes, bytearray)):
-                packets.append(bytes(current))
+            elif isinstance(current, (bytes, bytearray, memoryview)):
+                packets.append(current)
                 current = None
             else:
                 current = None
         return packets
+
+    def _send_packet(self, message):
+        send_fn = getattr(self.server, "_send_datagram", None)
+        if send_fn is not None:
+            send_fn(message, self.client_address)
+        else:
+            sock = getattr(self, "socket", self.server.socket)
+            sock.sendto(message, self.client_address)
 
     def send_response(self, response):
         """
@@ -294,17 +327,15 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
             packet is sent as its own UDP datagram. Legacy tuple
             (packet, continuation) responses are still understood.
         """
-        sock = getattr(self, "socket", self.server.socket)
         for message in self._normalize_packets(response):
-            sock.sendto(message, self.client_address)
+            self._send_packet(message)
 
     def _respond(self, peer_state, response, touch=True):
         packets = self._normalize_packets(response)
         if not packets:
             return
-        sock = getattr(self, "socket", self.server.socket)
         for message in packets:
-            sock.sendto(message, self.client_address)
+            self._send_packet(message)
         if peer_state is not None and touch:
             peer_state.mark_sent()
         return
@@ -997,17 +1028,92 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
     # the active client_registry.
 
 
-class _TFTPServerSocketServer(socketserver.UDPServer):
-    """socketserver wrapper that runs periodic transfer maintenance."""
+class _TFTPServerAdapter:
+    """Compatibility adapter exposed as ``TFTPServer.server``."""
 
-    allow_reuse_address = True
-    max_packet_size = 65535
+    def __init__(self, owner):
+        self._owner = owner
 
-    def service_actions(self):
-        super().service_actions()
-        callback = getattr(self, "service_transfers", None)
-        if callback is not None:
-            callback()
+    @property
+    def socket(self):
+        return self._owner._sock
+
+    @property
+    def server_address(self):
+        return self._owner.server_address
+
+    @property
+    def root(self):
+        return self._owner.root
+
+    @root.setter
+    def root(self, value):
+        self._owner.root = value
+
+    @property
+    def strict_rfc1350(self):
+        return self._owner.strict_rfc1350
+
+    @strict_rfc1350.setter
+    def strict_rfc1350(self, value):
+        self._owner.strict_rfc1350 = value
+
+    @property
+    def clients(self):
+        return self._owner.client_registry
+
+    @clients.setter
+    def clients(self, value):
+        self._owner.client_registry = value
+        self._owner.clients = value
+
+    @property
+    def dally_clients(self):
+        return self._owner.dally_registry
+
+    @dally_clients.setter
+    def dally_clients(self, value):
+        self._owner.dally_registry = value
+
+    @property
+    def dynamic_file_handler(self):
+        return self._owner.dynamic_file_handler
+
+    @dynamic_file_handler.setter
+    def dynamic_file_handler(self, value):
+        self._owner.dynamic_file_handler = value
+
+    @property
+    def allow_overwrite(self):
+        return self._owner.allow_overwrite
+
+    @allow_overwrite.setter
+    def allow_overwrite(self, value):
+        self._owner.allow_overwrite = value
+
+    @property
+    def dally_timeout(self):
+        return self._owner.dally_timeout
+
+    @dally_timeout.setter
+    def dally_timeout(self, value):
+        self._owner.dally_timeout = value
+
+    @property
+    def service_transfers(self):
+        return self._owner._service_transfers
+
+    def _send_datagram(self, packet, peer):
+        return self._owner._send_datagram(packet, peer)
+
+    def serve_forever(self, poll_interval=None):
+        return self._owner.serve_forever(poll_interval=poll_interval)
+
+    def shutdown(self):
+        return self._owner.shutdown()
+
+    def server_close(self):
+        return self._owner.server_close()
 
 
 class TFTPServerGarbageCollector(threading.Thread):
@@ -1015,7 +1121,7 @@ class TFTPServerGarbageCollector(threading.Thread):
     A gc thread to clean up the server's state of timed out clients.
 
     Kept for API compatibility; TFTPServer now runs cleanup and
-    retransmission in the server polling loop via service_actions().
+    retransmission on a timer in its selectors event loop.
     """
 
     def __init__(self, clients):
@@ -1083,33 +1189,59 @@ class TFTPServer:
         self.client_registry = {}
         self.clients = self.client_registry
         self.dally_registry = {}
+        self._closed = False
         self._serving = False
+        self._serve_thread = None
         self._thread = None
         self._serve_started = threading.Event()
+        self._shutdown_requested = threading.Event()
+        self._serve_done = threading.Event()
+        self._serve_done.set()
+        self._send_queue = collections.deque()
+        self._write_registered = False
+        self._sock = None
+        self._wake_r = None
+        self._wake_w = None
+        self._selector = None
+        self._recv_buf = bytearray(65536)
         self._notification_handler = None
 
         if not os.path.isdir(self.root):
             raise TFTPServerConfigurationError("The specified TFTP root does not exist")
 
         self.ip, self.netmask = get_ip_config_for_iface(self.iface)
-        self.server = _TFTPServerSocketServer((self.ip, port), TFTPServerHandler)
-        proto.configure_udp_socket_buffers(
-            self.server.socket,
-            proto.TFTP_SERVER_SOCKET_BUF_SIZE,
-            proto.TFTP_SERVER_SOCKET_BUF_FALLBACKS,
-        )
-        self.server.root = self.root
-        self.server.strict_rfc1350 = self.strict_rfc1350
-        self.server.clients = self.client_registry
-        self.server.dally_clients = self.dally_registry
-        self.server.dynamic_file_handler = dynamic_file_handler
-        self.server.allow_overwrite = allow_overwrite
-        self.server.dally_timeout = self.dally_timeout
-        self.server.service_transfers = self._service_transfers
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._sock = sock
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            proto.configure_udp_socket_buffers(
+                sock,
+                proto.TFTP_SERVER_SOCKET_BUF_SIZE,
+                proto.TFTP_SERVER_SOCKET_BUF_FALLBACKS,
+            )
+            sock.bind((self.ip, port))
+            sock.setblocking(False)
+
+            wake_r, wake_w = socket.socketpair()
+            self._wake_r = wake_r
+            self._wake_w = wake_w
+            wake_r.setblocking(False)
+            wake_w.setblocking(False)
+
+            selector = selectors.DefaultSelector()
+            self._selector = selector
+            selector.register(sock, selectors.EVENT_READ, data=_SOCK_KEY)
+            selector.register(wake_r, selectors.EVENT_READ, data=_WAKE_KEY)
+        except BaseException:
+            self._close_io()
+            raise
+
         # Reflect the actual bound port (useful with port=0).
-        self.port = self.server.server_address[1]
-        self.server_address = self.server.server_address
-        self.address = self.server.server_address
+        self.server_address = self._sock.getsockname()
+        self.port = self.server_address[1]
+        self.address = self.server_address
+        self.server = _TFTPServerAdapter(self)
+        self._handler = TFTPServerHandler.create_dispatcher(self.server)
 
         # Add callback notifications only when requested, and remember the
         # handler so it can be removed on close.
@@ -1117,6 +1249,152 @@ class TFTPServer:
             self._notification_handler = notify.CallbackEngine.install(
                 l, notification_callbacks
             )
+
+    def _close_io(self):
+        selector = self._selector
+        self._selector = None
+        self._write_registered = False
+        if selector is not None:
+            try:
+                selector.close()
+            except OSError:
+                pass
+        for attr in ("_sock", "_wake_r", "_wake_w"):
+            s = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def _wake_loop(self):
+        wake_w = self._wake_w
+        if wake_w is not None:
+            try:
+                wake_w.send(b"\x01")
+            except OSError:
+                pass
+
+    def _drain_wakeup(self):
+        wake_r = self._wake_r
+        if wake_r is None:
+            return
+        while True:
+            try:
+                chunk = wake_r.recv(1024)
+                if not chunk:
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+    def _enable_write_interest(self):
+        if (
+            not self._write_registered
+            and self._selector is not None
+            and self._sock is not None
+        ):
+            try:
+                self._selector.modify(
+                    self._sock,
+                    selectors.EVENT_READ | selectors.EVENT_WRITE,
+                    data=_SOCK_KEY,
+                )
+                self._write_registered = True
+            except (KeyError, ValueError, OSError):
+                pass
+
+    def _disable_write_interest(self):
+        if (
+            self._write_registered
+            and self._selector is not None
+            and self._sock is not None
+        ):
+            try:
+                self._selector.modify(
+                    self._sock,
+                    selectors.EVENT_READ,
+                    data=_SOCK_KEY,
+                )
+                self._write_registered = False
+            except (KeyError, ValueError, OSError):
+                pass
+
+    def _send_datagram(self, packet, peer):
+        if self._closed or self._sock is None:
+            return False
+        if self._send_queue:
+            if len(self._send_queue) >= _MAX_SEND_QUEUE:
+                l.debug("Dropping datagram to %s:%d: send queue full.", *peer)
+                return False
+            self._send_queue.append((packet, peer))
+            self._enable_write_interest()
+            return True
+        try:
+            self._sock.sendto(packet, peer)
+            return True
+        except OSError as exc:
+            if isinstance(exc, BlockingIOError) or exc.errno in (
+                errno.EAGAIN,
+                errno.EWOULDBLOCK,
+                errno.ENOBUFS,
+            ):
+                if len(self._send_queue) < _MAX_SEND_QUEUE:
+                    self._send_queue.append((packet, peer))
+                    self._enable_write_interest()
+                    return True
+                l.debug("Dropping datagram to %s:%d: send queue full.", *peer)
+                return False
+            l.debug("Error sending datagram to %s:%d: %s", *peer, exc)
+            return False
+
+    def _flush_send_queue(self):
+        sock = self._sock
+        if sock is None:
+            self._send_queue.clear()
+            return
+        while self._send_queue:
+            packet, peer = self._send_queue[0]
+            try:
+                sock.sendto(packet, peer)
+            except OSError as exc:
+                if isinstance(exc, BlockingIOError) or exc.errno in (
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                    errno.ENOBUFS,
+                ):
+                    break
+                l.debug("Error flushing datagram to %s:%d: %s", *peer, exc)
+                self._send_queue.popleft()
+                continue
+            self._send_queue.popleft()
+        if not self._send_queue:
+            self._disable_write_interest()
+
+    def _read_datagrams(self, recv_buf, recv_mv):
+        sock = self._sock
+        if sock is None:
+            return
+        handler = self._handler
+        for _ in range(_MAX_READ_BATCH):
+            if self._shutdown_requested.is_set():
+                break
+            try:
+                nbytes, addr = sock.recvfrom_into(recv_buf)
+            except BlockingIOError:
+                break
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    break
+                if exc.errno == errno.EINTR:
+                    continue
+                if self._shutdown_requested.is_set():
+                    break
+                l.debug("Error receiving UDP datagram: %s", exc)
+                break
+            handler.handle_datagram(bytes(recv_mv[:nbytes]), addr)
 
     def _service_transfers(self):
         now = time.monotonic()
@@ -1160,11 +1438,11 @@ class TFTPServer:
                 # Nothing to resend: do not refresh the activity timer, so
                 # the transfer can still go stale normally.
                 continue
-            try:
-                for packet in packets:
-                    self.server.socket.sendto(packet, peer)
-            except OSError as exc:
-                l.debug("Error retransmitting to %s:%d: %s", *peer, exc)
+            sent_any = False
+            for packet in packets:
+                if self._send_datagram(packet, peer):
+                    sent_any = True
+            if not sent_any:
                 continue
             peer_state.retransmit_count += 1
             peer_state.mark_sent()
@@ -1178,8 +1456,11 @@ class TFTPServer:
                 l.debug("Removed dallying peer %s:%d.", *peer)
 
     def serve_forever(self, poll_interval=None):
-        if poll_interval is None:
-            poll_interval = min(0.2, max(0.01, self.retransmit_timeout / 2.0))
+        if self._closed or self._selector is None or self._sock is None:
+            return
+        maintenance_interval = min(0.1, max(0.01, self.retransmit_timeout / 4.0))
+        if poll_interval is not None:
+            maintenance_interval = max(0.001, float(poll_interval))
         l.info(
             "Serving TFTP requests on %s/%s:%d in %s",
             self.iface,
@@ -1187,20 +1468,72 @@ class TFTPServer:
             self.port,
             self.root,
         )
+        self._shutdown_requested.clear()
+        self._serve_done.clear()
+        self._serve_thread = threading.current_thread()
         self._serving = True
         self._serve_started.set()
+        next_maintenance = time.monotonic() + maintenance_interval
+        recv_buf = self._recv_buf
+        recv_mv = memoryview(recv_buf)
         try:
-            self.server.serve_forever(poll_interval=poll_interval)
+            while not self._shutdown_requested.is_set():
+                if self._send_queue:
+                    timeout = (
+                        0.0 if not self._write_registered else maintenance_interval
+                    )
+                elif self.client_registry or self.dally_registry:
+                    timeout = max(0.0, next_maintenance - time.monotonic())
+                else:
+                    timeout = 0.25
+
+                try:
+                    events = self._selector.select(timeout=timeout)
+                except InterruptedError:
+                    continue
+                except (OSError, ValueError):
+                    if self._shutdown_requested.is_set() or self._closed:
+                        break
+                    raise
+
+                for key, mask in events:
+                    if key.data == _WAKE_KEY:
+                        self._drain_wakeup()
+                        continue
+                    if key.data == _SOCK_KEY:
+                        if mask & selectors.EVENT_WRITE:
+                            self._flush_send_queue()
+                        if mask & selectors.EVENT_READ:
+                            self._read_datagrams(recv_buf, recv_mv)
+
+                if self._shutdown_requested.is_set():
+                    break
+
+                now = time.monotonic()
+                if now >= next_maintenance:
+                    if self.client_registry or self.dally_registry:
+                        self._service_transfers()
+                    next_maintenance = now + maintenance_interval
         finally:
+            recv_mv.release()
             self._serving = False
+            self._serve_thread = None
+            self._serve_done.set()
 
     def shutdown(self):
-        if self._serving:
-            self.server.shutdown()
+        self._shutdown_requested.set()
+        self._wake_loop()
+        if self._serving and threading.current_thread() is not self._serve_thread:
+            self._serve_done.wait(timeout=5.0)
 
     def server_close(self):
         if self._serving:
-            self.server.shutdown()
+            self.shutdown()
+        self._closed = True
+        if self._thread is not None:
+            if threading.current_thread() is not self._thread:
+                self._thread.join(timeout=2)
+            self._thread = None
         for peer_state in list(self.client_registry.values()):
             if peer_state.op == proto.OP_WRQ:
                 peer_state.purge()
@@ -1210,15 +1543,13 @@ class TFTPServer:
         for peer_state in list(self.dally_registry.values()):
             peer_state.close_file()
         self.dally_registry.clear()
+        self._send_queue.clear()
         try:
-            self.server.server_close()
+            self._close_io()
         finally:
             if self._notification_handler is not None:
                 l.removeHandler(self._notification_handler)
                 self._notification_handler = None
-            if self._thread is not None:
-                self._thread.join(timeout=2)
-                self._thread = None
 
     close = server_close
 

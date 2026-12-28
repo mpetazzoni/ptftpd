@@ -1242,3 +1242,103 @@ def test_windowsize_clamped_by_byte_budget(running_server, tmp_path, monkeypatch
         assert oack[proto.TFTP_OPTION_WINDOWSIZE] == "8"
         peer.send(TFTPHelper.createERROR(proto.ERROR_UNDEF, "done"))
     assert wait_until(lambda: not srv.client_registry)
+
+
+def test_server_adapter_and_prompt_shutdown(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    with TFTPServer("127.0.0.1", str(root), port=0, retransmit_timeout=5.0) as srv:
+        for attr in (
+            "socket",
+            "server_address",
+            "root",
+            "strict_rfc1350",
+            "clients",
+            "dally_clients",
+            "dynamic_file_handler",
+            "allow_overwrite",
+            "dally_timeout",
+            "service_transfers",
+            "serve_forever",
+            "shutdown",
+            "server_close",
+        ):
+            assert hasattr(srv.server, attr), attr
+        assert srv.server.socket.getblocking() is False
+        thread = srv.start()
+        assert thread.is_alive()
+        started = time.monotonic()
+        srv.shutdown()
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.2
+        thread.join(timeout=1.0)
+        assert not thread.is_alive()
+
+
+def test_server_nonblocking_send_queue_flushes_on_eagain(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    payload = b"queued-payload" * 40
+    (root / "q.bin").write_bytes(payload)
+
+    srv = TFTPServer("127.0.0.1", str(root), port=0)
+    real_sock = srv._sock
+    fail_budget = {"count": 2}
+
+    class EAgainSocketProxy:
+        def __getattr__(self, name):
+            return getattr(real_sock, name)
+
+        def sendto(self, data, addr):
+            if fail_budget["count"] > 0:
+                fail_budget["count"] -= 1
+                raise BlockingIOError(11, "Resource temporarily unavailable")
+            return real_sock.sendto(data, addr)
+
+    srv._sock = EAgainSocketProxy()
+    srv.start()
+    try:
+        received = raw_download(
+            srv.port,
+            "q.bin",
+            opts={proto.TFTP_OPTION_BLKSIZE: 64, proto.TFTP_OPTION_WINDOWSIZE: 4},
+        )
+        assert received == payload
+        assert fail_budget["count"] == 0
+        assert not srv._send_queue
+        assert srv._write_registered is False
+    finally:
+        srv._sock = real_sock
+        srv.stop()
+
+
+def test_server_maintenance_is_timer_scheduled(tmp_path):
+    from ptftplib import TFTPClient
+
+    root = tmp_path / "root"
+    root.mkdir()
+    payload = b"M" * (512 * 128)  # 128 blocks + empty final block
+    (root / "many.bin").write_bytes(payload)
+
+    srv = TFTPServer("127.0.0.1", str(root), port=0, retransmit_timeout=1.0)
+    calls = {"n": 0}
+    original = srv._service_transfers
+
+    def counted():
+        calls["n"] += 1
+        return original()
+
+    srv._service_transfers = counted
+    srv.start()
+    try:
+        with TFTPClient(
+            ("127.0.0.1", srv.port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 512, proto.TFTP_OPTION_WINDOWSIZE: 1},
+            timeout=1.0,
+        ) as client:
+            data = client.get_to_memory("many.bin")
+        assert data == payload and data.success
+        # Timer-scheduled maintenance must not scan on every single datagram.
+        assert calls["n"] < 20
+    finally:
+        srv.stop()
