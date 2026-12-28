@@ -261,14 +261,14 @@ def test_block_number_wraparound(tftpd_factory, tmp_path):
         server.host,
         server.port,
         "wrap.bin",
-        options={"blksize": "8", "windowsize": "1000"},
-        timeout=30.0,
+        # A moderate window crosses 65536 blocks quickly without overflowing
+        # the loopback receive buffer with a single huge burst.
+        options={"blksize": "8", "windowsize": "64"},
+        timeout=20.0,
     )
 
     assert oack is not None
     assert int(oack["blksize"]) == 8
-    # The server may restrict the window to fit one datagram, but it must
-    # still negotiate a large window (otherwise this test would be slow).
     assert int(oack["windowsize"]) > 1
     assert len(received) == len(data)
     assert sha256(received) == sha256(data)

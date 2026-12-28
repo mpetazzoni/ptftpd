@@ -173,6 +173,16 @@ def _remaining(deadline):
     return remaining
 
 
+def _udp_socket():
+    """Create a UDP socket with a larger receive buffer for bursty windows."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+    except OSError:
+        pass
+    return sock
+
+
 def _recv_packet(sock, deadline):
     sock.settimeout(_remaining(deadline))
     raw, addr = sock.recvfrom(65536)
@@ -181,7 +191,7 @@ def _recv_packet(sock, deadline):
 
 def tftp_get(host, port, filename, mode="octet", options=None, timeout=10.0):
     """Download ``filename`` and return ``(data, oack_options_or_None)``."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock = _udp_socket()
     deadline = time.monotonic() + timeout
     try:
         sock.sendto(build_rrq(filename, mode, options), (host, port))
@@ -192,6 +202,7 @@ def tftp_get(host, port, filename, mode="octet", options=None, timeout=10.0):
         expected = 1
         window_count = 0
         last_acked = None
+        pending = {}
 
         while True:
             pkt, addr = _recv_packet(sock, deadline)
@@ -209,20 +220,32 @@ def tftp_get(host, port, filename, mode="octet", options=None, timeout=10.0):
             block = pkt["block"]
             chunk = pkt["data"]
             if block == expected:
-                received += chunk
-                if len(chunk) < blksize:
-                    sock.sendto(build_ack(block), addr)
-                    return bytes(received), oack
-                expected = (expected + 1) % PACKETNUM_MOD
-                window_count += 1
-                if window_count >= window:
-                    sock.sendto(build_ack(block), addr)
-                    last_acked = block
-                    window_count = 0
-            elif last_acked is not None and block == last_acked and window_count == 0:
+                buffered = [(block, chunk)]
+                next_block = (block + 1) % PACKETNUM_MOD
+                while next_block in pending:
+                    buffered.append((next_block, pending.pop(next_block)))
+                    next_block = (next_block + 1) % PACKETNUM_MOD
+                for b, data in buffered:
+                    received += data
+                    expected = (b + 1) % PACKETNUM_MOD
+                    window_count += 1
+                    last_acked = b
+                    if len(data) < blksize:
+                        sock.sendto(build_ack(b), addr)
+                        return bytes(received), oack
+                    if window_count >= window:
+                        sock.sendto(build_ack(b), addr)
+                        window_count = 0
+                continue
+            if last_acked is not None and block == last_acked and window_count == 0:
                 # Retransmission of the last acknowledged block.
                 sock.sendto(build_ack(block), addr)
-            # Duplicates inside a window or unexpected blocks are ignored.
+                continue
+            # Buffer later blocks in the current window so a lost packet can
+            # be recovered by retransmission without discarding the window.
+            diff = (block - expected) % PACKETNUM_MOD
+            if 0 < diff < window and block not in pending:
+                pending[block] = chunk
     finally:
         sock.close()
 
@@ -230,7 +253,7 @@ def tftp_get(host, port, filename, mode="octet", options=None, timeout=10.0):
 def tftp_put(host, port, filename, data, mode="octet", options=None, timeout=10.0):
     """Upload ``data`` as ``filename`` and return the OACK options or None."""
     data = bytes(data)
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock = _udp_socket()
     deadline = time.monotonic() + timeout
     try:
         sock.sendto(build_wrq(filename, mode, options), (host, port))

@@ -69,6 +69,9 @@ class ProcessHandle:
                 with self._cond:
                     self._lines.append(line)
                     self._cond.notify_all()
+        except (OSError, ValueError):
+            # The pipe may be closed during teardown while the thread reads.
+            pass
         finally:
             with self._cond:
                 self._eof = True
@@ -126,12 +129,14 @@ class ProcessHandle:
                     except subprocess.TimeoutExpired:
                         pass
         finally:
-            try:
-                if proc.stdout is not None:
-                    proc.stdout.close()
-            except OSError:
-                pass
             self._reader.join(timeout=2.0)
+            try:
+                if proc.stdout is not None and not proc.stdout.closed:
+                    proc.stdout.close()
+            except (OSError, ValueError):
+                pass
+            if self._reader.is_alive():
+                self._reader.join(timeout=1.0)
 
     def _signal_group(self, sig):
         proc = self.proc
