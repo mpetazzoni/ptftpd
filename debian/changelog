@@ -1,3 +1,23 @@
+ptftpd (2.1.1-1) unstable; urgency=medium
+
+  * New upstream release 2.1.1:
+    - add generic zero-dependency protocol FSM core (ptftplib/fsm.py) and
+      migrate TFTPState, TFTPServer, and TFTPClient onto explicit transitions
+    - add TFTP loopback benchmark suite and avoid per-packet settimeout() and
+      redundant clock calls in TFTPClient._transfer_loop()
+    - extract shared ptftplib/_netboot.py helpers, migrate dhcpd/bootpd/pxed
+      CLIs to argparse with clean Ctrl-C exit code 130, and add --timeout and
+      --stale-timeout parity on pxed
+    - refactor ptftplib/ to McCabe complexity <= 10 with Ruff C901 enforcement
+      and remove dead pre-2.0 compatibility code
+    - harden DHCP/BOOTP/PXE framing, lease renewal, raw-socket lifecycle, TFTP
+      OACK/window/timeout/symlink/I/O/notification handling, and packaging/CI
+      workflows
+    - convert README and CHANGELOG to Markdown with SVG logo and architecture
+      diagram
+
+ -- Maxime Petazzoni <maxime.petazzoni@bulix.org>  Mon, 28 Dec 2026 23:28:11 -0500
+
 ptftpd (2.1.0-1) unstable; urgency=medium
 
   * New upstream release 2.1.0:
