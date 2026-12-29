@@ -405,11 +405,10 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         packets = self._normalize_packets(response)
         if not packets:
             return
-        for message in packets:
-            self._send_packet(message)
         if peer_state is not None and touch:
             peer_state.mark_sent()
-        return
+        for message in packets:
+            self._send_packet(message)
 
     def _remove_state(self, peer_state, purge=False):
         if purge:
