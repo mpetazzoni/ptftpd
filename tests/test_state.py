@@ -367,6 +367,11 @@ def test_resolve_path_jail(tmp_path):
         "sub/../../secret.txt",
         "C:\\windows\\system32\\drivers\\etc\\hosts",
         "C:relative",
+        "/C:/windows/win.ini",
+        "\\C:\\windows\\win.ini",
+        ".",
+        "./",
+        "a/..",
         "..",
         "a/../..",
         "nul\x00byte",
@@ -422,7 +427,15 @@ def test_windows_unsafe_names_rejected_only_on_windows(tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             state._validate_windows_path(bad)
 
-    for good in ["normal.txt", "console", "COM10", "LPT0", "name.with.dots"]:
+    for good in [
+        "normal.txt",
+        "./normal.txt",
+        "sub/./normal.txt",
+        "console",
+        "COM10",
+        "LPT0",
+        "name.with.dots",
+    ]:
         state._validate_windows_path(good)
 
     # On POSIX these names are ordinary filenames and must keep working.
@@ -432,6 +445,9 @@ def test_windows_unsafe_names_rejected_only_on_windows(tmp_path, monkeypatch):
         assert resolved == str(root.resolve() / name)
 
     monkeypatch.setattr(state, "_IS_WINDOWS", True)
+    assert state.resolve_path(str(root), "./normal.txt") == str(
+        root.resolve() / "normal.txt"
+    )
     for name in ["file:stream", "trailing.", "CON"]:
         with pytest.raises(ValueError):
             state.resolve_path(str(root), name)
@@ -545,7 +561,7 @@ def test_handle_data_memoryview_reused_buffer_is_safe():
                 sub.release()
             # Overwrite immediately after handle_data returns.
             reused[:] = b"\x00" * len(reused)
-            assert receiver.data is None
+            assert not hasattr(receiver, "data")
     assert receiver.done
     assert receiver.file.getvalue() == b"".join(chunks)
 
@@ -570,7 +586,7 @@ def test_handle_data_memoryview_reused_buffer_is_safe():
             finally:
                 sub.release()
             reused[:] = b"\xff" * len(reused)
-            assert receiver2.data is None
+            assert not hasattr(receiver2, "data")
     assert receiver2.done
     assert b"".join(writer.parts) == b"".join(chunks)
 
@@ -602,7 +618,7 @@ def test_handle_data_memoryview_reused_buffer_is_safe():
             finally:
                 sub.release()
             reused[:] = b"\xaa" * len(reused)
-            assert receiver3.data is None
+            assert not hasattr(receiver3, "data")
     assert receiver3.done
     assert b"".join(wrapped.parts) == b"".join(chunks)
     assert wrapped.file.getvalue() == b"".join(chunks)
@@ -642,3 +658,131 @@ def test_send_readinto_exact_multiple_emits_empty_final_block():
         chunks = [TFTPHelper.parseDATA(bytes(p[2:])) for p in packets]
         assert chunks == [(1, b"01234567"), (2, b"abcdefgh"), (3, b"")]
         assert st._final_block == 3
+
+
+def test_partial_window_receiver_timeout_acks_last_received():
+    # Window 1: _last_ack_sent is None, blocks 1..4 arrive, block 5 is lost.
+    receiver = make_receiver(blksize=4, windowsize=8)
+    for num in range(1, 5):
+        assert receiver.handle_data(num, b"abcd") == []
+    assert receiver._last_ack_sent is None
+    assert receiver._last_received == 4
+    assert receiver._ack_count == 4
+
+    retrans = receiver.retransmit_packets()
+    assert len(retrans) == 1
+    assert TFTPHelper.parseACK(retrans[0][2:]) == 4
+    assert receiver._ack_count == 0
+    assert receiver._last_ack_sent == 4
+    # A second timeout before block 5 arrives re-sends ACK(4).
+    retrans2 = receiver.retransmit_packets()
+    assert [TFTPHelper.parseACK(p[2:]) for p in retrans2] == [4]
+
+    # Complete blocks 5..16 (full windows at 12 and 16: windowsize=8 -> 5..12 ACKs 12,
+    # or test directly with windowsize=16 for _last_ack_sent == 16, _last_received == 20).
+    receiver2 = make_receiver(blksize=4, windowsize=16)
+    for num in range(1, 16):
+        assert receiver2.handle_data(num, b"xxxx") == []
+    ack16 = receiver2.handle_data(16, b"xxxx")
+    assert [TFTPHelper.parseACK(p[2:]) for p in ack16] == [16]
+    assert receiver2._last_ack_sent == 16
+    assert receiver2._ack_count == 0
+
+    for num in range(17, 21):
+        assert receiver2.handle_data(num, b"yyyy") == []
+    assert receiver2._last_ack_sent == 16
+    assert receiver2._last_received == 20
+    assert receiver2._ack_count == 4
+
+    retrans = receiver2.retransmit_packets()
+    assert [TFTPHelper.parseACK(p[2:]) for p in retrans] == [20]
+    assert receiver2._ack_count == 0
+    assert receiver2._last_ack_sent == 20
+
+    # Receiving final block 21 completes normally.
+    final_ack = receiver2.handle_data(21, b"zz")
+    assert [TFTPHelper.parseACK(p[2:]) for p in final_ack] == [21]
+    assert receiver2.done
+    assert receiver2._ack_count == 0
+
+
+def test_short_read_and_short_write_streams():
+    class ShortReadStream:
+        """Simulates an unbuffered stream returning fewer bytes than requested."""
+
+        def __init__(self, data, max_step=3):
+            self._data = data
+            self._pos = 0
+            self._step = max_step
+
+        def read(self, n=-1):
+            if self._pos >= len(self._data):
+                return b""
+            take = (
+                self._step if n < 0 else min(n, self._step, len(self._data) - self._pos)
+            )
+            chunk = self._data[self._pos : self._pos + take]
+            self._pos += take
+            return chunk
+
+    class ShortWriteStream:
+        """Simulates an unbuffered stream accepting at most max_step bytes per write."""
+
+        def __init__(self, max_step=3):
+            self.buf = bytearray()
+            self._step = max_step
+            self.calls = 0
+
+        def write(self, data):
+            self.calls += 1
+            take = min(len(data), self._step)
+            self.buf.extend(data[:take])
+            return take
+
+    source = b"0123456789abcdefgh"  # 18 bytes -> 8, 8, 2
+    sender = state.TFTPState(("127.0.0.1", 1), proto.OP_RRQ, "", "src", "octet")
+    sender.file = ShortReadStream(source, max_step=3)
+    sender.owns_file = False
+    sender.opts[proto.TFTP_OPTION_BLKSIZE] = 8
+    sender.opts[proto.TFTP_OPTION_WINDOWSIZE] = 4
+    sender.packetnum = 0
+    sender.last_acked = 0
+    sender.state = state.STATE_SEND
+
+    packets = sender.start_sending()
+    chunks = [TFTPHelper.parseDATA(bytes(p[2:])) for p in packets]
+    assert chunks == [(1, b"01234567"), (2, b"89abcdef"), (3, b"gh")]
+    assert sender._final_block == 3
+
+    writer = ShortWriteStream(max_step=3)
+    receiver = make_receiver(blksize=8, windowsize=1, mode="octet")
+    receiver.file = writer
+    for num, chunk in chunks:
+        receiver.handle_data(num, chunk)
+    assert receiver.done
+    assert bytes(writer.buf) == source
+    assert writer.calls >= 6
+
+    # Zero-progress write must raise an error instead of looping forever.
+    class ZeroWriter:
+        def write(self, _data):
+            return 0
+
+    bad_receiver = make_receiver(blksize=8, windowsize=1, mode="octet")
+    bad_receiver.file = ZeroWriter()
+    err = bad_receiver.handle_data(1, b"abcd")
+    assert bad_receiver.state == state.STATE_ERROR
+    assert TFTPHelper.get_opcode(err[0]) == proto.OP_ERROR
+
+
+def test_acked_bytes_tracks_confirmed_payload_only():
+    sender = make_sender(b"0123456789abcdefXY", blksize=8, windowsize=2)
+    sender.start_sending()
+    assert sender.acked_bytes == 0
+    sender.ack_received(1)
+    assert sender.acked_bytes == 8
+    sender.ack_received(2)
+    assert sender.acked_bytes == 16
+    sender.ack_received(3)
+    assert sender.acked_bytes == 18
+    assert sender.done

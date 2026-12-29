@@ -104,6 +104,7 @@ ERROR_UNKNOWN_ID = 5
 ERROR_FILE_ALREADY_EXISTS = 6
 ERROR_NO_SUCH_USER = 7
 ERROR_OPTION_NEGOCIATION = 8
+ERROR_OPTION_NEGOTIATION = ERROR_OPTION_NEGOCIATION
 
 TFTP_ERRORS = {
     ERROR_UNDEF: "Not defined, see error message (if any).",
@@ -114,7 +115,7 @@ TFTP_ERRORS = {
     ERROR_UNKNOWN_ID: "Unknown transfer ID.",
     ERROR_FILE_ALREADY_EXISTS: "File already exists.",
     ERROR_NO_SUCH_USER: "No such user.",
-    ERROR_OPTION_NEGOCIATION: "Option negociation failed",
+    ERROR_OPTION_NEGOCIATION: "Option negotiation failed.",
 }
 
 # TFTP transfer modes (mail is deprecated as of RFC1350)
@@ -224,26 +225,53 @@ def netascii_to_octet(data):
     return data.replace(b"\r\n", b"\n").replace(b"\r\x00", b"\r")
 
 
+def _log_ack(direction, num):
+    if not _LOG_PROTO:
+        return
+    if num > 0:
+        l.debug("  %s   %s: #%d", direction, TFTP_OPS[OP_ACK], num)
+    elif num == 0:
+        msg = (
+            "Acknowledging transfer." if direction == ">" else "Transfer acknowledged."
+        )
+        l.debug("  %s   %s: %s", direction, TFTP_OPS[OP_ACK], msg)
+
+
+def _log_data(direction, num, length):
+    if _LOG_PROTO:
+        l.debug("  %s  %s: #%d (%d bytes)", direction, TFTP_OPS[OP_DATA], num, length)
+
+
 class TFTPHelper:
     """
     Static helper methods for the TFTP protocol.
     """
 
     @staticmethod
+    def _encode_field(value, label):
+        text = str(value)
+        if "\x00" in text:
+            raise ValueError(f"embedded NUL byte in {label}")
+        return text.encode("ascii")
+
+    @staticmethod
     def _create_request(opcode, filename, mode, opts):
         if not filename:
             raise ValueError("empty filename")
+        if not isinstance(mode, str):
+            raise TypeError(f"mode must be a string, got {type(mode).__name__}")
+        mode = mode.lower()
         if mode not in TFTP_MODES:
             raise ValueError(f"unknown mode {mode}")
 
         packet = struct.pack("!H", opcode)
-        packet += filename.encode("ascii") + b"\x00"
+        packet += TFTPHelper._encode_field(filename, "filename") + b"\x00"
         packet += mode.encode("ascii") + b"\x00"
 
         if opts:
             for opt, val in opts.items():
-                packet += str(opt).encode("ascii") + b"\x00"
-                packet += str(val).encode("ascii") + b"\x00"
+                packet += TFTPHelper._encode_field(opt, "option name") + b"\x00"
+                packet += TFTPHelper._encode_field(val, "option value") + b"\x00"
         return packet
 
     @staticmethod
@@ -303,12 +331,7 @@ class TFTPHelper:
           The ack packet as a bytestring.
         """
 
-        if _LOG_PROTO:
-            if num > 0:
-                l.debug("  >   %s: #%d", TFTP_OPS[OP_ACK], num)
-            elif num == 0:
-                l.debug("  >   %s: Acknowledging transfer.", TFTP_OPS[OP_ACK])
-
+        _log_ack(">", num)
         return struct.pack("!HH", OP_ACK, num)
 
     @staticmethod
@@ -327,9 +350,8 @@ class TFTPHelper:
 
         error = TFTP_ERRORS.get(errno)
         if error is None:
+            errno = ERROR_UNDEF
             error = errmsg or TFTP_ERRORS[ERROR_UNDEF]
-            if errno not in TFTP_ERRORS:
-                errno = ERROR_UNDEF
         elif errno == ERROR_UNDEF and errmsg:
             error = errmsg
 
@@ -353,8 +375,7 @@ class TFTPHelper:
           The data packet as a bytestring.
         """
 
-        if _LOG_PROTO:
-            l.debug("  >  %s: #%d (%d bytes)", TFTP_OPS[OP_DATA], num, len(data))
+        _log_data(">", num, len(data))
         return struct.pack("!HH", OP_DATA, num) + data
 
     @staticmethod
@@ -373,8 +394,8 @@ class TFTPHelper:
 
         payload = bytearray()
         for opt, val in opts.items():
-            payload += str(opt).encode("ascii") + b"\x00"
-            payload += str(val).encode("ascii") + b"\x00"
+            payload += TFTPHelper._encode_field(opt, "option name") + b"\x00"
+            payload += TFTPHelper._encode_field(val, "option value") + b"\x00"
         return struct.pack("!H", OP_OACK) + bytes(payload)
 
     @staticmethod
@@ -455,17 +476,9 @@ class TFTPHelper:
 
         if len(request) != 2:
             raise SyntaxError("invalid acknowledgment packet")
-        try:
-            num = struct.unpack("!H", request)[0]
-        except struct.error as exc:
-            raise SyntaxError("invalid acknowledgment packet") from exc
+        num = struct.unpack("!H", request)[0]
 
-        if _LOG_PROTO:
-            if num > 0:
-                l.debug("  <   %s: #%d", TFTP_OPS[OP_ACK], num)
-            elif num == 0:
-                l.debug("  <   %s: Transfer acknowledged.", TFTP_OPS[OP_ACK])
-
+        _log_ack("<", num)
         return num
 
     @staticmethod
@@ -484,15 +497,10 @@ class TFTPHelper:
 
         if len(request) < 2:
             raise SyntaxError("invalid data packet")
-        try:
-            num = struct.unpack("!H", request[:2])[0]
-        except struct.error as exc:
-            raise SyntaxError("invalid data packet") from exc
-
+        num = struct.unpack("!H", request[:2])[0]
         data = request[2:]
 
-        if _LOG_PROTO:
-            l.debug("  <  %s: #%d (%d bytes)", TFTP_OPS[OP_DATA], num, len(data))
+        _log_data("<", num, len(data))
         return num, data
 
     @staticmethod
@@ -511,10 +519,7 @@ class TFTPHelper:
 
         if len(request) < 2:
             raise SyntaxError("invalid error packet")
-        try:
-            errno = struct.unpack("!H", request[:2])[0]
-        except struct.error as exc:
-            raise SyntaxError("invalid error packet") from exc
+        errno = struct.unpack("!H", request[:2])[0]
         raw_msg = request[2:].split(b"\x00")[0]
         errmsg = raw_msg.decode("ascii", "replace")
 
@@ -558,10 +563,7 @@ class TFTPHelper:
         if data:
             if len(data) < TFTP_OPCODE_LEN:
                 raise SyntaxError("invalid packet")
-            try:
-                return struct.unpack("!H", data[:2])[0]
-            except struct.error as exc:
-                raise SyntaxError("invalid packet") from exc
+            return struct.unpack("!H", data[:2])[0]
         return None
 
     @staticmethod

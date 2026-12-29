@@ -28,7 +28,6 @@ or more engines to the notification chain.
 """
 
 import logging
-import sys
 
 # Transfer states
 TRANSFER_STARTED = 1
@@ -72,13 +71,13 @@ class StreamEngine(logging.StreamHandler):
                 on log messages.
         """
 
-        logging.StreamHandler.__init__(self, stream)
+        super().__init__(stream)
 
         self.setFormatter(logging.Formatter(fmt))
         self.setLevel(loglevel)
 
     @staticmethod
-    def install(logger, stream=sys.stderr, loglevel=logging.WARNING, fmt="%(message)s"):
+    def install(logger, stream=None, loglevel=logging.WARNING, fmt="%(message)s"):
         handler = StreamEngine(stream, loglevel, fmt)
         logger.addHandler(handler)
         return handler
@@ -91,7 +90,7 @@ class DetailFilter(logging.Filter):
 
     def filter(self, record):
         r = record.__dict__
-        return all(["host" in r, "port" in r, "file" in r, "state" in r])
+        return "host" in r and "port" in r and "file" in r and "state" in r
 
 
 class DetailledStreamEngine(StreamEngine):
@@ -105,16 +104,17 @@ class DetailledStreamEngine(StreamEngine):
         restored afterwards for other log handlers down the chain."""
 
         state = record.state
-        record.state = _STATE_NAMES[record.state]
-
-        # Emit the log entry using the parent's method
-        StreamEngine.emit(self, record)
-        record.state = state
+        record.state = _STATE_NAMES.get(state, str(state))
+        try:
+            # Emit the log entry using the parent's method
+            super().emit(record)
+        finally:
+            record.state = state
 
     @staticmethod
     def install(
         logger,
-        stream=sys.stderr,
+        stream=None,
         loglevel=logging.INFO,
         fmt="%(message)s (%(host)s:%(port)d#%(file)s %(state)s)",
     ):
@@ -122,6 +122,9 @@ class DetailledStreamEngine(StreamEngine):
         handler.addFilter(DetailFilter())
         logger.addHandler(handler)
         return handler
+
+
+DetailedStreamEngine = DetailledStreamEngine
 
 
 class CallbackEngine(logging.Handler):
@@ -137,7 +140,7 @@ class CallbackEngine(logging.Handler):
         making sure all messages that pass the filter will be processed and
         result in a callback call."""
 
-        logging.Handler.__init__(self, logging.DEBUG)
+        super().__init__(logging.DEBUG)
         self.callbacks = callbacks
 
     def _nop(self, **kwargs):

@@ -194,6 +194,29 @@ def test_create_request_and_errors():
     assert TFTPHelper.get_data_size(512) == 516
     assert TFTPHelper.get_data_size(8) == 12
     assert proto.TFTP_LAN_WINDOW_SIZE == 16
+    assert proto.ERROR_OPTION_NEGOTIATION == proto.ERROR_OPTION_NEGOCIATION == 8
+
+
+def test_create_request_normalizes_mode_and_rejects_embedded_nul():
+    pkt = TFTPHelper.createRRQ("boot.bin", "OCTET", {"blksize": 512})
+    filename, mode, opts = TFTPHelper.parseRRQ(pkt[2:])
+    assert filename == "boot.bin"
+    assert mode == "octet"
+    assert opts == {"blksize": "512"}
+
+    pkt_na = TFTPHelper.createWRQ("note.txt", "NetAscii", {})
+    assert TFTPHelper.parseWRQ(pkt_na[2:]) == ("note.txt", "netascii", {})
+
+    with pytest.raises(ValueError):
+        TFTPHelper.createRRQ("bad\x00name", "octet", {})
+    with pytest.raises(ValueError):
+        TFTPHelper.createRRQ("ok", "octet", {"blk\x00size": 512})
+    with pytest.raises(ValueError):
+        TFTPHelper.createRRQ("ok", "octet", {"blksize": "512\x00"})
+    with pytest.raises(ValueError):
+        TFTPHelper.createOACK({"blk\x00size": 512})
+    with pytest.raises(ValueError):
+        TFTPHelper.createOACK({"blksize": "512\x00"})
 
 
 def test_configure_udp_socket_buffers_fallback_and_no_shrink():

@@ -6,6 +6,9 @@ Primary public API::
 """
 
 from . import notify, proto, state
+from .proto import TFTPHelper
+from .state import TFTPState
+from .version import version as __version__
 
 __all__ = [
     "TFTPClient",
@@ -16,17 +19,18 @@ __all__ = [
     "TFTPTransferError",
     "TransferBytes",
     "TransferResult",
+    "__version__",
     "client",
     "get_ip_config_for_iface",
     "get_max_udp_datagram_size",
     "notify",
     "proto",
     "state",
+    "tftpclient",
+    "tftpserver",
 ]
 
 _LAZY = {
-    "TFTPHelper": (".proto", "TFTPHelper"),
-    "TFTPState": (".state", "TFTPState"),
     "TFTPClient": (".tftpclient", "TFTPClient"),
     "TFTPTransferError": (".tftpclient", "TFTPTransferError"),
     "TransferBytes": (".tftpclient", "TransferBytes"),
@@ -54,4 +58,4 @@ def __getattr__(name):
 
 
 def __dir__():
-    return sorted(list(globals().keys()) + list(_LAZY.keys()))
+    return sorted(set(globals()) | set(_LAZY))
