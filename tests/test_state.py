@@ -18,7 +18,7 @@ def make_sender(data, blksize=8, windowsize=1, mode="octet"):
     st.opts[proto.TFTP_OPTION_WINDOWSIZE] = windowsize
     st.packetnum = 0
     st.last_acked = 0
-    st.state = state.STATE_SEND
+    st.begin_sending()
     return st
 
 
@@ -30,7 +30,7 @@ def make_receiver(blksize=8, windowsize=1, mode="octet"):
     st.opts[proto.TFTP_OPTION_WINDOWSIZE] = windowsize
     st.packetnum = 1
     st.last_acked = 0
-    st.state = state.STATE_RECV
+    st.begin_receiving()
     return st
 
 
@@ -537,7 +537,7 @@ def test_send_readinto_partial_and_fallback():
         st.opts[proto.TFTP_OPTION_WINDOWSIZE] = 4
         st.packetnum = 0
         st.last_acked = 0
-        st.state = state.STATE_SEND
+        st.begin_sending()
 
         packets = st.start_sending()
         chunks = [TFTPHelper.parseDATA(bytes(p[2:])) for p in packets]
@@ -650,7 +650,7 @@ def test_send_readinto_exact_multiple_emits_empty_final_block():
         st.opts[proto.TFTP_OPTION_WINDOWSIZE] = 4
         st.packetnum = 0
         st.last_acked = 0
-        st.state = state.STATE_SEND
+        st.begin_sending()
 
         packets = st.start_sending()
         assert len(packets) == 3
@@ -747,7 +747,7 @@ def test_short_read_and_short_write_streams():
     sender.opts[proto.TFTP_OPTION_WINDOWSIZE] = 4
     sender.packetnum = 0
     sender.last_acked = 0
-    sender.state = state.STATE_SEND
+    sender.begin_sending()
 
     packets = sender.start_sending()
     chunks = [TFTPHelper.parseDATA(bytes(p[2:])) for p in packets]
@@ -786,3 +786,216 @@ def test_acked_bytes_tracks_confirmed_payload_only():
     sender.ack_received(3)
     assert sender.acked_bytes == 18
     assert sender.done
+
+
+def test_tftp_state_legacy_constants_and_readonly_properties():
+    assert state.STATE_SEND is state.TransferState.SENDING
+    assert state.STATE_SEND == 1
+    assert state.STATE_SEND_OACK is state.TransferState.SEND_OACK
+    assert state.STATE_SEND_OACK == 2
+    assert state.STATE_SEND_LAST is state.TransferState.SENDING_LAST
+    assert state.STATE_SEND_LAST == 4
+    assert state.STATE_RECV is state.TransferState.RECEIVING
+    assert state.STATE_RECV == 8
+    assert state.STATE_ERROR is state.TransferState.FAILED
+    assert state.STATE_ERROR == 32
+
+    st = state.TFTPState(("127.0.0.1", 1), proto.OP_RRQ, "", "f", "octet")
+    assert st.state is state.TransferState.INIT
+    assert st.done is False
+    with pytest.raises(AttributeError):
+        st.state = state.STATE_SEND
+    with pytest.raises(AttributeError):
+        st.done = True
+
+
+def test_tftp_state_fsm_valid_lifecycle_paths():
+    # 1) Server RRQ with OACK and single-block (0-byte) file:
+    #    INIT -> SEND_OACK -> SENDING -> SENDING_LAST -> COMPLETED.
+    st = state.TFTPState(("127.0.0.1", 1), proto.OP_RRQ, "", "empty", "octet")
+    st.file = io.BytesIO(b"")
+    st.owns_file = False
+    st.oack_opts = {proto.TFTP_OPTION_BLKSIZE: 8}
+    assert st.begin_send_oack() is state.TransferState.SEND_OACK
+    assert not st.done
+    pkts = st.ack_received(0)
+    assert len(pkts) == 1
+    assert st.state is state.TransferState.SENDING_LAST
+    assert not st.done
+    assert st.ack_received(1) == []
+    assert st.state is state.TransferState.COMPLETED
+    assert st.done
+
+    # 2) Client RRQ via WAIT_OACK -> RECEIVING -> COMPLETED -> DALLY.
+    rx = state.TFTPState(("127.0.0.1", 2), proto.OP_RRQ, "", "f", "octet")
+    rx.file = io.BytesIO()
+    rx.owns_file = False
+    assert rx.begin_wait_oack() is state.TransferState.WAIT_OACK
+    assert rx.begin_receiving() is state.TransferState.RECEIVING
+    acks = rx.handle_data(1, b"hi")
+    assert len(acks) == 1
+    assert rx.state is state.TransferState.COMPLETED
+    assert rx.done
+    until = time.monotonic() + 5.0
+    assert rx.enter_dally(until) is state.TransferState.DALLY
+    assert rx.dally_until == until
+    assert rx.done
+    # Retransmitted final DATA block is re-ACKed during DALLY; other blocks ignored.
+    re_ack = rx.handle_data(1, b"hi")
+    assert len(re_ack) == 1
+    assert TFTPHelper.parseACK(re_ack[0][2:]) == 1
+    assert rx.handle_data(2, b"nope") == []
+
+    # 3) Client WRQ via WAIT_OACK -> SENDING -> SENDING_LAST -> COMPLETED.
+    tx = state.TFTPState(("127.0.0.1", 3), proto.OP_WRQ, "", "u", "octet")
+    tx.file = io.BytesIO(b"hello")
+    tx.owns_file = False
+    assert tx.begin_wait_oack() is state.TransferState.WAIT_OACK
+    assert tx.begin_sending() is state.TransferState.SENDING
+    pkts = tx.start_sending()
+    assert len(pkts) == 1
+    assert tx.state is state.TransferState.SENDING_LAST
+    assert tx.ack_received(1) == []
+    assert tx.state is state.TransferState.COMPLETED
+    assert tx.done
+
+
+def test_tftp_state_fsm_illegal_transitions_raise():
+    # Cannot transition out of FAILED; fail() is idempotent on FAILED.
+    failed = state.TFTPState(("127.0.0.1", 1), proto.OP_RRQ, "", "f", "octet")
+    assert failed.fail(proto.ERROR_FILE_NOT_FOUND) is state.TransferState.FAILED
+    assert failed.error == proto.ERROR_FILE_NOT_FOUND
+    assert failed.fail(proto.ERROR_UNDEF) is state.TransferState.FAILED
+    assert failed.error == proto.ERROR_UNDEF
+    for method in (
+        failed.begin_send_oack,
+        failed.begin_wait_oack,
+        failed.begin_sending,
+        failed.begin_receiving,
+        failed.mark_final_block_sent,
+        failed.complete,
+        lambda: failed.enter_dally(1.0),
+    ):
+        with pytest.raises(state.InvalidTransitionError):
+            method()
+    # Direct FSM trigger on terminal FAILED raises even for FAIL.
+    with pytest.raises(state.InvalidTransitionError):
+        failed._fsm.trigger(state.TransferEvent.FAIL)
+
+    # Cannot jump directly INIT -> SENDING_LAST / COMPLETED / DALLY.
+    fresh = state.TFTPState(("127.0.0.1", 1), proto.OP_RRQ, "", "f", "octet")
+    for method in (
+        fresh.mark_final_block_sent,
+        fresh.complete,
+        lambda: fresh.enter_dally(1.0),
+    ):
+        with pytest.raises(state.InvalidTransitionError):
+            method()
+
+    # Cannot switch from SENDING to RECEIVING / SEND_OACK / WAIT_OACK / COMPLETED.
+    sending = make_sender(b"0123456789", blksize=8, windowsize=1)
+    for method in (
+        sending.begin_send_oack,
+        sending.begin_wait_oack,
+        sending.begin_sending,
+        sending.begin_receiving,
+        sending.complete,
+        lambda: sending.enter_dally(1.0),
+    ):
+        with pytest.raises(state.InvalidTransitionError):
+            method()
+
+    # Receiving DATA while SENDING rejects with ERROR_ILLEGAL_OP and transitions to FAILED.
+    err_pkts = sending.handle_data(1, b"abc")
+    assert sending.state is state.TransferState.FAILED
+    assert TFTPHelper.get_opcode(err_pkts[0]) == proto.OP_ERROR
+    assert TFTPHelper.parseERROR(err_pkts[0][2:])[0] == proto.ERROR_ILLEGAL_OP
+
+    # Cannot re-enter WAIT_OACK or SENDING from RECEIVING.
+    recv = make_receiver(blksize=8)
+    for method in (
+        recv.begin_send_oack,
+        recv.begin_wait_oack,
+        recv.begin_sending,
+        recv.begin_receiving,
+        recv.mark_final_block_sent,
+        lambda: recv.enter_dally(1.0),
+    ):
+        with pytest.raises(state.InvalidTransitionError):
+            method()
+
+    # COMPLETED allows only ENTER_DALLY; cannot go to SENDING, FAILED, etc.
+    recv.handle_data(1, b"done")
+    assert recv.state is state.TransferState.COMPLETED
+    for method in (
+        recv.begin_send_oack,
+        recv.begin_wait_oack,
+        recv.begin_sending,
+        recv.begin_receiving,
+        recv.mark_final_block_sent,
+        recv.complete,
+        lambda: recv.fail(proto.ERROR_UNDEF),
+    ):
+        with pytest.raises(state.InvalidTransitionError):
+            method()
+    assert recv.error is None
+
+    # DALLY is terminal: rejects every transition including ENTER_DALLY and FAIL.
+    recv.enter_dally(time.monotonic() + 1.0)
+    assert recv.state is state.TransferState.DALLY
+    for method in (
+        recv.begin_send_oack,
+        recv.begin_wait_oack,
+        recv.begin_sending,
+        recv.begin_receiving,
+        recv.mark_final_block_sent,
+        recv.complete,
+        lambda: recv.enter_dally(time.monotonic() + 2.0),
+        lambda: recv.fail(proto.ERROR_UNDEF),
+    ):
+        with pytest.raises(state.InvalidTransitionError):
+            method()
+
+
+def test_completed_and_dally_protocol_handlers_return_error_without_raising():
+    # ack_received() on a COMPLETED receiver returns ERROR_ILLEGAL_OP without
+    # raising InvalidTransitionError or corrupting state.
+    recv = make_receiver(blksize=8)
+    recv.handle_data(1, b"done")
+    assert recv.state is state.TransferState.COMPLETED
+    err = recv.ack_received(1)
+    assert TFTPHelper.get_opcode(err[0]) == proto.OP_ERROR
+    assert TFTPHelper.parseERROR(err[0][2:])[0] == proto.ERROR_ILLEGAL_OP
+    assert recv.state is state.TransferState.COMPLETED
+    assert recv.done
+    assert recv.error is None
+
+    # ack_received() on a DALLY receiver returns ERROR_ILLEGAL_OP without raising.
+    recv.enter_dally(time.monotonic() + 5.0)
+    assert recv.state is state.TransferState.DALLY
+    err_dally = recv.ack_received(1)
+    assert TFTPHelper.get_opcode(err_dally[0]) == proto.OP_ERROR
+    assert TFTPHelper.parseERROR(err_dally[0][2:])[0] == proto.ERROR_ILLEGAL_OP
+    assert recv.state is state.TransferState.DALLY
+    assert recv.done
+    assert recv.error is None
+
+    # ack_received() and handle_data() on a COMPLETED sender both return
+    # ERROR_ILLEGAL_OP without raising InvalidTransitionError or mutating state.
+    sender = make_sender(b"ok", blksize=8)
+    sender.start_sending()
+    assert sender.ack_received(1) == []
+    assert sender.state is state.TransferState.COMPLETED
+    err_ack = sender.ack_received(1)
+    assert TFTPHelper.get_opcode(err_ack[0]) == proto.OP_ERROR
+    assert TFTPHelper.parseERROR(err_ack[0][2:])[0] == proto.ERROR_ILLEGAL_OP
+    assert sender.state is state.TransferState.COMPLETED
+    assert sender.done
+    assert sender.error is None
+
+    err_data = sender.handle_data(1, b"bad")
+    assert TFTPHelper.get_opcode(err_data[0]) == proto.OP_ERROR
+    assert TFTPHelper.parseERROR(err_data[0][2:])[0] == proto.ERROR_ILLEGAL_OP
+    assert sender.state is state.TransferState.COMPLETED
+    assert sender.done
+    assert sender.error is None

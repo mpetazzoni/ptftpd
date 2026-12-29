@@ -418,6 +418,8 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         self.server.clients.pop(self.client_address, None)
 
     def _fail(self, peer_state, error_code, response=None):
+        if not peer_state.done:
+            peer_state.fail(error_code)
         if response is None:
             response = proto.TFTPHelper.createERROR(error_code)
         self._remove_state(peer_state, purge=(peer_state.op == proto.OP_WRQ))
@@ -427,8 +429,7 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         self, peer_state, error_code, msg, *args, level=logging.WARNING
     ):
         peer_state.close_file()
-        peer_state.state = state.STATE_ERROR
-        peer_state.error = error_code
+        peer_state.fail(error_code)
         l.log(level, msg, *args, extra=peer_state.extra(notify.TRANSFER_FAILED))
         return proto.TFTPHelper.createERROR(error_code)
 
@@ -836,7 +837,6 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         peer_state.filesize = filesize
         peer_state.packetnum = 0
         peer_state.last_acked = 0
-        peer_state.state = state.STATE_SEND
 
         if not self._prepare_options(peer_state, opts_req, op):
             return self._reject_request(
@@ -854,10 +854,11 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         )
 
         if peer_state.oack_opts:
-            peer_state.state = state.STATE_SEND_OACK
+            peer_state.begin_send_oack()
             self.server.clients[self.client_address] = peer_state
             return self._respond(peer_state, peer_state.create_oack_packet())
 
+        peer_state.begin_sending()
         packets = peer_state.start_sending()
         if peer_state.state == state.STATE_ERROR:
             l.error(
@@ -996,7 +997,7 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         peer_state.remove_on_purge = True
         peer_state.filesize = 0
         peer_state.packetnum = 1
-        peer_state.state = state.STATE_RECV
+        peer_state.begin_receiving()
         peer_state._initial_response = proto.TFTPHelper.createACK(0)
 
         l.info(
@@ -1081,13 +1082,51 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
             return None
         return self._handle_data(num, data)
 
+    def _finalize_upload(self, peer_state, packets, progressed):
+        if peer_state.temp_filepath is not None:
+            try:
+                self._commit_upload(peer_state)
+            except OSError as exc:
+                error_code = self._map_os_error(exc)
+                if error_code == proto.ERROR_UNDEF:
+                    error_code = proto.ERROR_ACCESS_VIOLATION
+                peer_state.fail(error_code)
+                l.warning(
+                    "Error finalizing upload of %s: %s",
+                    peer_state.filename,
+                    exc,
+                    extra=peer_state.extra(notify.TRANSFER_FAILED),
+                )
+                self._respond(
+                    peer_state,
+                    proto.TFTPHelper.createERROR(error_code),
+                    touch=False,
+                )
+                self._remove_state(peer_state, purge=True)
+                return
+            peer_state.complete()
+
+        self._respond(peer_state, packets, touch=progressed)
+        l.debug("  <  DATA: %d packet(s) received.", peer_state.total_packets)
+        l.debug("  >   ACK: Transfer complete, %d byte(s).", peer_state.filesize)
+        l.info(
+            "Transfer of file %s completed.",
+            peer_state.filename,
+            extra=peer_state.extra(notify.TRANSFER_COMPLETED),
+        )
+        # Keep WRQ state around briefly so a retransmitted final DATA
+        # (when our final ACK was lost) gets re-acknowledged.
+        self.server.clients.pop(self.client_address, None)
+        peer_state.enter_dally(time.monotonic() + self.server.dally_timeout)
+        self.server.dally_clients[self.client_address] = peer_state
+
     def _handle_data(self, num, data):
         peer_state = self.server.clients.get(self.client_address)
         if peer_state is None:
             dally = self.server.dally_clients.get(self.client_address)
             if (
                 dally is not None
-                and dally.done
+                and dally.state == state.TransferState.DALLY
                 and time.monotonic() <= dally.dally_until
             ):
                 # Re-ACK only a retransmitted copy of the completed final
@@ -1109,7 +1148,8 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
             )
 
         progress_before = peer_state.progress_seq
-        packets = peer_state.handle_data(num, data)
+        defer_complete = peer_state.temp_filepath is not None
+        packets = peer_state.handle_data(num, data, defer_complete=defer_complete)
         progressed = peer_state.progress_seq != progress_before
 
         if peer_state.state == state.STATE_ERROR:
@@ -1121,40 +1161,8 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
             self._remove_state(peer_state, purge=True)
             return None
 
-        if peer_state.done:
-            try:
-                self._commit_upload(peer_state)
-            except OSError as exc:
-                error_code = self._map_os_error(exc)
-                if error_code == proto.ERROR_UNDEF:
-                    error_code = proto.ERROR_ACCESS_VIOLATION
-                l.warning(
-                    "Error finalizing upload of %s: %s",
-                    peer_state.filename,
-                    exc,
-                    extra=peer_state.extra(notify.TRANSFER_FAILED),
-                )
-                self._respond(
-                    peer_state,
-                    proto.TFTPHelper.createERROR(error_code),
-                    touch=False,
-                )
-                self._remove_state(peer_state, purge=True)
-                return None
-            self._respond(peer_state, packets, touch=progressed)
-            l.debug("  <  DATA: %d packet(s) received.", peer_state.total_packets)
-            l.debug("  >   ACK: Transfer complete, %d byte(s).", peer_state.filesize)
-            l.info(
-                "Transfer of file %s completed.",
-                peer_state.filename,
-                extra=peer_state.extra(notify.TRANSFER_COMPLETED),
-            )
-            # Keep WRQ state around briefly so a retransmitted final DATA
-            # (when our final ACK was lost) gets re-acknowledged.
-            self.server.clients.pop(self.client_address, None)
-            peer_state.dally_until = time.monotonic() + self.server.dally_timeout
-            self.server.dally_clients[self.client_address] = peer_state
-            return None
+        if peer_state.done or peer_state.pending_complete:
+            return self._finalize_upload(peer_state, packets, progressed)
 
         return self._respond(peer_state, packets, touch=progressed)
 
@@ -1163,7 +1171,7 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         Serves ERROR packets.
         """
         try:
-            _, errmsg = proto.TFTPHelper.parseERROR(request)
+            errcode, errmsg = proto.TFTPHelper.parseERROR(request)
         except SyntaxError:
             # Ignore malformed ERROR packets
             return
@@ -1172,6 +1180,8 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         if peer_state is None:
             return
 
+        if not peer_state.done:
+            peer_state.fail(errcode)
         l.warning(
             "Error packet received: %s",
             errmsg,
@@ -1554,6 +1564,8 @@ class TFTPServer:
                 pkt_mv.release()
 
     def _drop_transfer(self, peer, peer_state):
+        if not peer_state.done:
+            peer_state.fail()
         if peer_state.op == proto.OP_WRQ:
             peer_state.purge()
         else:

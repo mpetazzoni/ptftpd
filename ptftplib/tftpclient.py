@@ -423,7 +423,8 @@ class TFTPClient:
 
     def _fail_os_error(self, peer_state, exc):
         self._set_error(str(exc), os_errno=getattr(exc, "errno", None))
-        peer_state.state = state.STATE_ERROR
+        if not peer_state.done:
+            peer_state.fail()
 
     def _send_unknown_tid_error(self, addr):
         with contextlib.suppress(OSError):
@@ -494,11 +495,11 @@ class TFTPClient:
     ):
         if now >= next_retransmit and self._retries_used >= self.retries:
             self._set_error("Connection timed out.")
-            peer_state.state = state.STATE_ERROR
+            peer_state.fail()
             return "stop"
         if now >= deadline:
             self._set_error("Transfer deadline exceeded.")
-            peer_state.state = state.STATE_ERROR
+            peer_state.fail()
             return "stop"
         if now >= next_retransmit:
             if not self._retransmit_once(peer_state, peer_ip, peer_port):
@@ -624,6 +625,7 @@ class TFTPClient:
         if dally_timeout <= 0 or peer_state.tid is None or self.sock is None:
             return
         deadline = time.monotonic() + dally_timeout
+        peer_state.enter_dally(deadline)
         recv_fn = getattr(self.sock, "recvfrom_view", self.sock.recvfrom)
         try:
             while True:
@@ -651,8 +653,8 @@ class TFTPClient:
 
     def _fail_protocol(self, peer_state, message, code, error_packet=True):
         self._set_error(message, code)
-        peer_state.state = state.STATE_ERROR
-        peer_state.error = code
+        if not peer_state.done:
+            peer_state.fail(code)
         if error_packet:
             return [proto.TFTPHelper.createERROR(code)]
         return None
@@ -801,13 +803,18 @@ class TFTPClient:
 
     def _reject_oack(self, peer_state, message):
         self._set_error(message, proto.ERROR_OPTION_NEGOCIATION)
-        peer_state.state = state.STATE_ERROR
-        peer_state.error = proto.ERROR_OPTION_NEGOCIATION
+        if not peer_state.done:
+            peer_state.fail(proto.ERROR_OPTION_NEGOCIATION)
         return proto.TFTPHelper.createERROR(proto.ERROR_OPTION_NEGOCIATION)
 
     def _handle_duplicate_oack(self, peer_state):
         # Ignore or safely re-ack duplicate/late OACK packets without resetting
         # transfer state or bumping progress_seq.
+        if peer_state.state in (
+            state.TransferState.INIT,
+            state.TransferState.WAIT_OACK,
+        ):
+            return False, None
         if peer_state.op == proto.OP_RRQ:
             if peer_state._last_received is not None:
                 return True, None
@@ -897,7 +904,7 @@ class TFTPClient:
 
     def _apply_oack_response(self, peer_state):
         if peer_state.op == proto.OP_RRQ:
-            peer_state.state = state.STATE_RECV
+            peer_state.begin_receiving()
             peer_state.packetnum = 1
             ack = proto.TFTPHelper.createACK(0)
             peer_state._last_ack_sent = 0
@@ -905,7 +912,7 @@ class TFTPClient:
             return ack
 
         if peer_state.op == proto.OP_WRQ:
-            peer_state.state = state.STATE_SEND
+            peer_state.begin_sending()
             peer_state.last_acked = 0
             packets = peer_state.start_sending()
             if peer_state.state == state.STATE_ERROR:
@@ -931,6 +938,14 @@ class TFTPClient:
         if handled:
             return dup_response
 
+        if peer_state.state not in (
+            state.TransferState.INIT,
+            state.TransferState.WAIT_OACK,
+        ):
+            return self._reject_oack(
+                peer_state, "Unsupported or unrequested option in OACK."
+            )
+
         parsed, error_pkt = self._validate_oack_options(peer_state, opts)
         if error_pkt is not None:
             return error_pkt
@@ -949,27 +964,42 @@ class TFTPClient:
             return None
         return self._handle_ack(self.PTFTP_STATE, num)
 
+    def _prepare_ack_state(self, peer_state, num):
+        if peer_state.op != proto.OP_WRQ:
+            return self._fail_protocol(
+                peer_state, "Unexpected ACK!", proto.ERROR_ILLEGAL_OP
+            )
+        if peer_state.state == state.TransferState.WAIT_OACK:
+            if num != 0:
+                return self._fail_protocol(
+                    peer_state,
+                    "Got ACK with incoherent data packet number.",
+                    proto.ERROR_ILLEGAL_OP,
+                )
+            peer_state.begin_sending()
+            return None
+        if peer_state.state not in (
+            state.TransferState.SENDING,
+            state.TransferState.SENDING_LAST,
+        ):
+            return self._fail_protocol(
+                peer_state, "Unexpected ACK!", proto.ERROR_ILLEGAL_OP
+            )
+        return None
+
     def _handle_ack(self, peer_state, num):
         if not peer_state:
             return proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID)
 
-        if peer_state.op != proto.OP_WRQ or peer_state.state not in (
-            state.STATE_SEND,
-            state.STATE_SEND_LAST,
-        ):
-            self._set_error("Unexpected ACK!", proto.ERROR_ILLEGAL_OP)
-            peer_state.state = state.STATE_ERROR
-            peer_state.error = proto.ERROR_ILLEGAL_OP
-            return proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)
+        err = self._prepare_ack_state(peer_state, num)
+        if err is not None:
+            return err
 
         packets = peer_state.ack_received(num)
         if peer_state.state == state.STATE_ERROR:
-            self._set_error(
-                "Got ACK with incoherent data packet number.", peer_state.error
-            )
-            return packets or [
-                proto.TFTPHelper.createERROR(peer_state.error or proto.ERROR_ILLEGAL_OP)
-            ]
+            err_code = peer_state.error or proto.ERROR_ILLEGAL_OP
+            self._set_error("Got ACK with incoherent data packet number.", err_code)
+            return packets or [proto.TFTPHelper.createERROR(err_code)]
         if peer_state.done:
             return None
         return packets
@@ -982,30 +1012,37 @@ class TFTPClient:
             return None
         return self._handle_data(self.PTFTP_STATE, num, data)
 
+    def _prepare_data_state(self, peer_state, num, data):
+        if peer_state.op != proto.OP_RRQ or peer_state.state not in (
+            state.TransferState.WAIT_OACK,
+            state.TransferState.RECEIVING,
+        ):
+            return self._fail_protocol(
+                peer_state, "Unexpected DATA!", proto.ERROR_ILLEGAL_OP
+            )
+        if len(data) > peer_state.blksize:
+            return self._fail_protocol(
+                peer_state, "Data packet too large.", proto.ERROR_ILLEGAL_OP
+            )
+        if peer_state.state == state.TransferState.WAIT_OACK:
+            if num != 1:
+                return []
+            peer_state.begin_receiving()
+        return None
+
     def _handle_data(self, peer_state, num, data):
         if not peer_state:
             return proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID)
 
-        if peer_state.op != proto.OP_RRQ or peer_state.state != state.STATE_RECV:
-            self._set_error("Unexpected DATA!", proto.ERROR_ILLEGAL_OP)
-            peer_state.state = state.STATE_ERROR
-            peer_state.error = proto.ERROR_ILLEGAL_OP
-            return proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)
-
-        if len(data) > peer_state.blksize:
-            self._set_error("Data packet too large.", proto.ERROR_ILLEGAL_OP)
-            peer_state.state = state.STATE_ERROR
-            peer_state.error = proto.ERROR_ILLEGAL_OP
-            return proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)
+        early = self._prepare_data_state(peer_state, num, data)
+        if early is not None:
+            return early
 
         packets = peer_state.handle_data(num, data)
         if peer_state.state == state.STATE_ERROR:
-            self._set_error(
-                "Error receiving data.", peer_state.error or proto.ERROR_UNDEF
-            )
-            return packets or [
-                proto.TFTPHelper.createERROR(peer_state.error or proto.ERROR_UNDEF)
-            ]
+            err_code = peer_state.error or proto.ERROR_UNDEF
+            self._set_error("Error receiving data.", err_code)
+            return packets or [proto.TFTPHelper.createERROR(err_code)]
         return packets
 
     def serveERROR(self, op, request):
@@ -1020,9 +1057,8 @@ class TFTPClient:
             errno_, proto.TFTP_ERRORS[proto.ERROR_UNDEF]
         )
         self._set_error(message, errno_)
-        if peer_state is not None:
-            peer_state.state = state.STATE_ERROR
-            peer_state.error = errno_
+        if peer_state is not None and not peer_state.done:
+            peer_state.fail(errno_)
         return
 
     # ------------------------------------------------------------------
@@ -1039,10 +1075,13 @@ class TFTPClient:
         peer_state.filesize = 0
         peer_state.packetnum = 1
         peer_state.last_acked = 0
-        peer_state.state = state.STATE_RECV
 
         opts = self._request_opts(proto.OP_RRQ)
         self._requested_opts = dict(opts)
+        if opts:
+            peer_state.begin_wait_oack()
+        else:
+            peer_state.begin_receiving()
         request = proto.TFTPHelper.createRRQ(remote, self.transfer_mode, opts)
         l.info(
             "Downloading %s from %s:%d...",
@@ -1222,10 +1261,13 @@ class TFTPClient:
         peer_state.filesize = int(size)
         peer_state.packetnum = 0
         peer_state.last_acked = 0
-        peer_state.state = state.STATE_SEND
 
         opts = self._request_opts(proto.OP_WRQ, size=size)
         self._requested_opts = dict(opts)
+        if opts:
+            peer_state.begin_wait_oack()
+        else:
+            peer_state.begin_sending()
         request = proto.TFTPHelper.createWRQ(remote, self.transfer_mode, opts)
         l.info(
             "Uploading %s to %s:%d...",

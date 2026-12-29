@@ -16,7 +16,67 @@
 # You should have received a copy of the GNU General Public License
 # along with pTFTPd.  If not, see <http://www.gnu.org/licenses/>.
 
-import contextlib
+"""TFTP transfer state, option handling, windowing, and protocol FSM.
+
+Each :class:`TFTPState` instance owns a :class:`~ptftplib.fsm.StateMachine`
+backed by the immutable module-level :data:`TFTP_TRANSITIONS` table.
+
+State diagram::
+
+                                  SEND_OACK
+                        +--------------------------> SEND_OACK --+
+                        |                               |        |
+                        |         WAIT_OACK             | START_ |
+                        +--------------------------> WAIT_OACK   | SEND
+                        |                           /   |        |
+                        |  START_SEND              /    |        v
+    INIT ---------------+-------------------------+-----+--> SENDING
+      |                 |  START_RECV             |              |
+      |                 +-------------------------+--+           | FINAL_BLOCK_SENT
+      |                                              |           v
+      |                                              |      SENDING_LAST
+      |                                              v           |
+      |                                         RECEIVING        | COMPLETE
+      |                                              |           v
+      |                                              +-----> COMPLETED
+      |                                                          |
+      |                                                          | ENTER_DALLY
+      |                                                          v
+      |                                                        DALLY (terminal)
+      |
+      +--- FAIL (from INIT, SEND_OACK, WAIT_OACK,
+                 SENDING, SENDING_LAST, RECEIVING) ----------> FAILED (terminal)
+
+Transition table:
+
++---------------+------------------+---------------+
+| Source        | Event            | Target        |
++===============+==================+===============+
+| INIT          | SEND_OACK        | SEND_OACK     |
+| INIT          | WAIT_OACK        | WAIT_OACK     |
+| INIT          | START_SEND       | SENDING       |
+| INIT          | START_RECV       | RECEIVING     |
+| INIT          | FAIL             | FAILED        |
+| SEND_OACK     | START_SEND       | SENDING       |
+| SEND_OACK     | FAIL             | FAILED        |
+| WAIT_OACK     | START_SEND       | SENDING       |
+| WAIT_OACK     | START_RECV       | RECEIVING     |
+| WAIT_OACK     | FAIL             | FAILED        |
+| SENDING       | FINAL_BLOCK_SENT | SENDING_LAST  |
+| SENDING       | FAIL             | FAILED        |
+| SENDING_LAST  | COMPLETE         | COMPLETED     |
+| SENDING_LAST  | FAIL             | FAILED        |
+| RECEIVING     | COMPLETE         | COMPLETED     |
+| RECEIVING     | FAIL             | FAILED        |
+| COMPLETED     | ENTER_DALLY      | DALLY         |
++---------------+------------------+---------------+
+
+``DALLY`` and ``FAILED`` are terminal states with no outgoing transitions.
+:meth:`TFTPState.fail` is idempotent when the transfer is already ``FAILED``,
+while rejecting ``COMPLETED`` and ``DALLY`` with
+:class:`~ptftplib.fsm.InvalidTransitionError`.
+"""
+
 import errno
 import io
 import os
@@ -24,8 +84,27 @@ import re
 import struct
 import tempfile
 import time
+from enum import Enum, IntEnum
 
 from . import proto
+from .fsm import InvalidTransitionError, StateMachine, TransitionTable
+
+__all__ = [
+    "STATE_ERROR",
+    "STATE_MAX_RETRIES",
+    "STATE_RECV",
+    "STATE_RETRANSMIT_TIMEOUT",
+    "STATE_SEND",
+    "STATE_SEND_LAST",
+    "STATE_SEND_OACK",
+    "STATE_TIMEOUT_SECS",
+    "TFTP_TRANSITIONS",
+    "InvalidTransitionError",
+    "TFTPState",
+    "TransferEvent",
+    "TransferState",
+    "resolve_path",
+]
 
 _SAFE_MV_WRITE_TYPES = (
     io.BufferedWriter,
@@ -81,11 +160,71 @@ def _read_exact(fileobj, size):
     return bytes(buf)
 
 
-STATE_SEND = 1
-STATE_SEND_OACK = 2
-STATE_SEND_LAST = 4
-STATE_RECV = 8
-STATE_ERROR = 32
+class TransferState(IntEnum):
+    """Explicit TFTP transfer lifecycle states.
+
+    Integer values match the historical ``STATE_*`` constants so existing
+    comparisons such as ``peer_state.state == state.STATE_SEND`` continue to
+    work unchanged.
+    """
+
+    INIT = 0
+    SENDING = 1
+    SEND_OACK = 2
+    WAIT_OACK = 3
+    SENDING_LAST = 4
+    RECEIVING = 8
+    COMPLETED = 16
+    DALLY = 24
+    FAILED = 32
+
+
+class TransferEvent(Enum):
+    """Events driving transitions in :data:`TFTP_TRANSITIONS`."""
+
+    SEND_OACK = "send_oack"
+    WAIT_OACK = "wait_oack"
+    START_SEND = "start_send"
+    START_RECV = "start_recv"
+    FINAL_BLOCK_SENT = "final_block_sent"
+    COMPLETE = "complete"
+    ENTER_DALLY = "enter_dally"
+    FAIL = "fail"
+
+
+TFTP_TRANSITIONS = TransitionTable(
+    {
+        (TransferState.INIT, TransferEvent.SEND_OACK): TransferState.SEND_OACK,
+        (TransferState.INIT, TransferEvent.WAIT_OACK): TransferState.WAIT_OACK,
+        (TransferState.INIT, TransferEvent.START_SEND): TransferState.SENDING,
+        (TransferState.INIT, TransferEvent.START_RECV): TransferState.RECEIVING,
+        (TransferState.INIT, TransferEvent.FAIL): TransferState.FAILED,
+        (TransferState.SEND_OACK, TransferEvent.START_SEND): TransferState.SENDING,
+        (TransferState.SEND_OACK, TransferEvent.FAIL): TransferState.FAILED,
+        (TransferState.WAIT_OACK, TransferEvent.START_SEND): TransferState.SENDING,
+        (TransferState.WAIT_OACK, TransferEvent.START_RECV): TransferState.RECEIVING,
+        (TransferState.WAIT_OACK, TransferEvent.FAIL): TransferState.FAILED,
+        (
+            TransferState.SENDING,
+            TransferEvent.FINAL_BLOCK_SENT,
+        ): TransferState.SENDING_LAST,
+        (TransferState.SENDING, TransferEvent.FAIL): TransferState.FAILED,
+        (TransferState.SENDING_LAST, TransferEvent.COMPLETE): TransferState.COMPLETED,
+        (TransferState.SENDING_LAST, TransferEvent.FAIL): TransferState.FAILED,
+        (TransferState.RECEIVING, TransferEvent.COMPLETE): TransferState.COMPLETED,
+        (TransferState.RECEIVING, TransferEvent.FAIL): TransferState.FAILED,
+        (TransferState.COMPLETED, TransferEvent.ENTER_DALLY): TransferState.DALLY,
+    },
+    states=TransferState,
+    terminal_states=(TransferState.DALLY, TransferState.FAILED),
+)
+
+# Legacy module-level state constants mapped onto TransferState members.
+STATE_SEND = TransferState.SENDING
+STATE_SEND_OACK = TransferState.SEND_OACK
+STATE_SEND_LAST = TransferState.SENDING_LAST
+STATE_RECV = TransferState.RECEIVING
+STATE_ERROR = TransferState.FAILED
 
 STATE_TIMEOUT_SECS = 10
 STATE_RETRANSMIT_TIMEOUT = 1.0
@@ -209,9 +348,7 @@ class TFTPState:
         self.remove_on_purge = False  # Delete self.filepath on purge
         self.temp_filepath = None  # Temp upload path for atomic replacement
         self.filesize = 0  # File size in bytes
-        self.state = None  # Current transaction state
-        # (send/recv/last/error)
-        self.done = False  # Transaction complete flag
+        self._fsm = StateMachine(TransferState.INIT, TFTP_TRANSITIONS)
 
         # Option defaults
         self.opts = {
@@ -253,7 +390,61 @@ class TFTPState:
         self._decode_pending = b""
         self._initial_response = None
         self._oack_received = False
+        self._pending_complete = False
         self.dally_until = None
+
+    @property
+    def state(self):
+        return self._fsm.state
+
+    @property
+    def done(self):
+        return self._fsm.state in (TransferState.COMPLETED, TransferState.DALLY)
+
+    @property
+    def pending_complete(self):
+        return self._pending_complete
+
+    def begin_send_oack(self):
+        """Transition INIT -> SEND_OACK (server RRQ awaiting client ACK(0))."""
+        return self._fsm.trigger(TransferEvent.SEND_OACK)
+
+    def begin_wait_oack(self):
+        """Transition INIT -> WAIT_OACK (client awaiting OACK or RFC 1350 reply)."""
+        return self._fsm.trigger(TransferEvent.WAIT_OACK)
+
+    def begin_sending(self):
+        """Transition INIT / SEND_OACK / WAIT_OACK -> SENDING."""
+        return self._fsm.trigger(TransferEvent.START_SEND)
+
+    def begin_receiving(self):
+        """Transition INIT / WAIT_OACK -> RECEIVING."""
+        return self._fsm.trigger(TransferEvent.START_RECV)
+
+    def mark_final_block_sent(self):
+        """Transition SENDING -> SENDING_LAST once the final short block is queued."""
+        return self._fsm.trigger(TransferEvent.FINAL_BLOCK_SENT)
+
+    def complete(self):
+        """Transition SENDING_LAST / RECEIVING -> COMPLETED."""
+        next_state = self._fsm.trigger(TransferEvent.COMPLETE)
+        self._pending_complete = False
+        return next_state
+
+    def enter_dally(self, until):
+        """Transition COMPLETED -> DALLY and record the dally expiration timestamp."""
+        next_state = self._fsm.trigger(TransferEvent.ENTER_DALLY)
+        self.dally_until = until
+        return next_state
+
+    def fail(self, error_code=None):
+        """Transition an active transfer into FAILED (idempotent if already FAILED)."""
+        if self._fsm.state is not TransferState.FAILED:
+            self._fsm.trigger(TransferEvent.FAIL)
+        self._pending_complete = False
+        if error_code is not None:
+            self.error = error_code
+        return TransferState.FAILED
 
     @property
     def blksize(self):
@@ -295,8 +486,10 @@ class TFTPState:
         }
 
     def __del__(self):
-        with contextlib.suppress(Exception):
+        try:
             self.close_file()
+        except Exception:  # noqa: BLE001, S110 - interpreter teardown safety
+            pass
 
     def __str__(self):
         op = proto.TFTP_OPS.get(self.op, self.op)
@@ -428,17 +621,17 @@ class TFTPState:
         Returns the list of packets to send (may be empty if we are not in a
         sending state).
         """
-        if self.state == STATE_SEND_OACK:
+        if self.state == TransferState.SEND_OACK:
             return [self.create_oack_packet()]
-        if self.state not in (STATE_SEND,):
+        if self.state is not TransferState.SENDING:
             return []
         if self._sent or self._final_block is not None:
             return []
         return self._fill_window()
 
     def _error_packets(self, code):
-        self.state = STATE_ERROR
-        self.error = code
+        if not self.done:
+            self.fail(code)
         return [proto.TFTPHelper.createERROR(code)]
 
     def _read_next_block(self, blksize):
@@ -540,7 +733,7 @@ class TFTPState:
 
             if data_len < blksize:
                 self._final_block = blocknum
-                self.state = STATE_SEND_LAST
+                self.mark_final_block_sent()
                 self.close_file()
                 packets.append(packet)
                 break
@@ -572,10 +765,10 @@ class TFTPState:
             and num == self._final_block
             and not self._sent
         ):
-            self.done = True
+            self.complete()
             self.close_file()
             return []
-        if self.state == STATE_SEND:
+        if self.state == TransferState.SENDING:
             return self._fill_window()
         return []
 
@@ -611,15 +804,15 @@ class TFTPState:
         the ACK advances the transfer; duplicate or ignored ACKs must not
         keep a stale transfer alive.
         """
-        if self.state == STATE_SEND_OACK:
+        if self.state == TransferState.SEND_OACK:
             if num != 0:
                 return self._error_packets(proto.ERROR_ILLEGAL_OP)
             self.ping()
             self.progress_seq += 1
-            self.state = STATE_SEND
+            self.begin_sending()
             return self._fill_window()
 
-        if self.state not in (STATE_SEND, STATE_SEND_LAST):
+        if self.state not in (TransferState.SENDING, TransferState.SENDING_LAST):
             return self._error_packets(proto.ERROR_ILLEGAL_OP)
 
         if not self._sent:
@@ -649,7 +842,19 @@ class TFTPState:
         # Order matters: decode CRLF before CR NUL so CR NUL LF becomes CR LF.
         return buf.replace(b"\r\n", b"\n").replace(b"\r\x00", b"\r")
 
-    def _accept_data_block(self, num, data, blksize):
+    def _finish_receive(self, num, *, defer_complete=False):
+        self.packetnum = num
+        self.close_file()
+        self._ack_count = 0
+        self._last_ack_sent = num
+        if defer_complete:
+            self._pending_complete = True
+        else:
+            self.remove_on_purge = False
+            self.complete()
+        return [proto.TFTPHelper.createACK(num)]
+
+    def _accept_data_block(self, num, data, blksize, *, defer_complete=False):
         final = len(data) < blksize
         if self.mode == "netascii":
             write_data = self._decode_netascii_piece(data, final=final)
@@ -682,14 +887,7 @@ class TFTPState:
         self._ack_count += 1
 
         if final:
-            self.packetnum = num
-            self.done = True
-            self.state = STATE_RECV
-            self.remove_on_purge = False
-            self.close_file()
-            self._ack_count = 0
-            self._last_ack_sent = num
-            return [proto.TFTPHelper.createACK(num)]
+            return self._finish_receive(num, defer_complete=defer_complete)
 
         self.packetnum = (num + 1) & proto.TFTP_PACKETNUM_MASK
         if self._ack_count >= self.windowsize:
@@ -714,19 +912,25 @@ class TFTPState:
             return [self._initial_response]
         return []
 
-    def handle_data(self, num, data):
+    def handle_data(self, num, data, *, defer_complete=False):
         """Handle a DATA packet received by the receiving side.
 
         Returns the list of packets to send in response (ACK(s) or an ERROR
-        if writing failed).
+        if writing failed).  When ``defer_complete=True`` is passed, receiving
+        the final short block closes the file and marks ``pending_complete``
+        while remaining in ``RECEIVING`` until the caller commits external
+        state and invokes :meth:`complete` (or :meth:`fail`).
         """
-        if self.state != STATE_RECV:
-            return self._error_packets(proto.ERROR_ILLEGAL_OP)
-
-        if self.done:
+        if (
+            self.state in (TransferState.COMPLETED, TransferState.DALLY)
+            and self._last_received is not None
+        ):
             if num == self.packetnum:
                 return [proto.TFTPHelper.createACK(num)]
             return []
+
+        if self.state != TransferState.RECEIVING:
+            return self._error_packets(proto.ERROR_ILLEGAL_OP)
 
         blksize = self.blksize
         if len(data) > blksize:
@@ -737,7 +941,9 @@ class TFTPState:
 
         diff = (num - self.packetnum) & proto.TFTP_PACKETNUM_MASK
         if diff == 0:
-            return self._accept_data_block(num, data, blksize)
+            return self._accept_data_block(
+                num, data, blksize, defer_complete=defer_complete
+            )
         if diff >= _BLOCK_HALF:
             return self._handle_duplicate_data(num)
 
@@ -749,18 +955,9 @@ class TFTPState:
     # Retransmission
     # ------------------------------------------------------------------
 
-    def retransmit_packets(self):
-        """Return the packets to resend when a timeout expires."""
-        if self.state == STATE_ERROR:
-            return [self.error_packet()]
-        if self.state == STATE_SEND_OACK:
-            return [self.create_oack_packet()]
-        if self.state in (STATE_SEND, STATE_SEND_LAST):
-            if self._sent:
-                return [packet for _num, packet in self._sent]
-            return []
+    def _retransmit_recv(self):
         if (
-            self.state == STATE_RECV
+            self.state == TransferState.RECEIVING
             and self._last_received is not None
             and self._ack_count > 0
         ):
@@ -771,4 +968,21 @@ class TFTPState:
             return [proto.TFTPHelper.createACK(self._last_ack_sent)]
         if self._last_received is None and self._initial_response is not None:
             return [self._initial_response]
+        return []
+
+    def retransmit_packets(self):
+        """Return the packets to resend when a timeout expires."""
+        st = self.state
+        if st == TransferState.FAILED:
+            return [self.error_packet()]
+        if st == TransferState.SEND_OACK:
+            return [self.create_oack_packet()]
+        if st in (TransferState.SENDING, TransferState.SENDING_LAST):
+            return [packet for _num, packet in self._sent] if self._sent else []
+        if st in (
+            TransferState.RECEIVING,
+            TransferState.COMPLETED,
+            TransferState.DALLY,
+        ):
+            return self._retransmit_recv()
         return []
