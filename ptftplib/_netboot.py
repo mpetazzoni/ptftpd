@@ -21,6 +21,7 @@ queries, TLV option parsing, lease pool allocation helpers, and a resilient
 raw-socket server loop with clean shutdown support.
 """
 
+import contextlib
 import errno
 import ipaddress
 import random
@@ -382,6 +383,33 @@ def parse_tlv_options(options):
         i = end
 
 
+def _parse_ipv4_udp_frame(pkt, error_cls):
+    """Validate Ethernet/IPv4/UDP framing for a BOOTP request and return payload."""
+    if len(pkt) < 14 or struct.unpack("!H", pkt[12:14])[0] != ETHERNET_IP_PROTO:
+        raise error_cls()
+    server_mac, client_mac = pkt[0:6], pkt[6:12]
+
+    ip_packet = pkt[14:]
+    if len(ip_packet) < 20 or (ip_packet[0] >> 4) != 4:
+        raise error_cls()
+    header_len = (ip_packet[0] & 0x0F) * 4
+    frag = struct.unpack("!H", ip_packet[6:8])[0]
+    if header_len < 20 or (frag & 0x3FFF) != 0 or ip_packet[9] != IP_UDP_PROTO:
+        raise error_cls()
+    ip_total_len = struct.unpack("!H", ip_packet[2:4])[0]
+    if not (header_len + 8 <= ip_total_len <= len(ip_packet)):
+        raise error_cls()
+
+    udp_packet = ip_packet[header_len:ip_total_len]
+    src_port, dst_port, udp_len, _udp_csum = struct.unpack("!4H", udp_packet[:8])
+    if src_port != 68 or dst_port != 67:
+        raise error_cls()
+    if not (8 + 240 <= udp_len <= len(udp_packet)):
+        raise error_cls()
+
+    return server_mac, client_mac, udp_packet[8:udp_len]
+
+
 def parse_bootp_frame(pkt, error_cls):
     """Validate and parse an Ethernet/IPv4/UDP/BOOTP client request frame.
 
@@ -390,39 +418,8 @@ def parse_bootp_frame(pkt, error_cls):
     never parsed as options), UDP ports 68 -> 67, BOOTP op == BOOTPREQUEST,
     Ethernet htype/hlen (1/6), magic cookie, and matching Ethernet/chaddr MAC.
     """
-    pkt = bytes(pkt)
-    if len(pkt) < 14:
-        raise error_cls()
+    server_mac, client_mac, payload = _parse_ipv4_udp_frame(bytes(pkt), error_cls)
 
-    if struct.unpack("!H", pkt[12:14])[0] != ETHERNET_IP_PROTO:
-        raise error_cls()
-    server_mac, client_mac = pkt[0:6], pkt[6:12]
-
-    ip_packet = pkt[14:]
-    if len(ip_packet) < 20:
-        raise error_cls()
-    if (ip_packet[0] >> 4) != 4:
-        raise error_cls()
-    header_len = (ip_packet[0] & 0x0F) * 4
-    if header_len < 20:
-        raise error_cls()
-    frag = struct.unpack("!H", ip_packet[6:8])[0]
-    if (frag & 0x3FFF) != 0:
-        raise error_cls()
-    if ip_packet[9] != IP_UDP_PROTO:
-        raise error_cls()
-    ip_total_len = struct.unpack("!H", ip_packet[2:4])[0]
-    if not (header_len + 8 <= ip_total_len <= len(ip_packet)):
-        raise error_cls()
-
-    udp_packet = ip_packet[header_len:ip_total_len]
-    src_port, dst_port, udp_len, _udp_csum = struct.unpack("!4H", udp_packet[:8])
-    if not (src_port == 68 and dst_port == 67):
-        raise error_cls()
-    if not (8 + 240 <= udp_len <= len(udp_packet)):
-        raise error_cls()
-
-    payload = udp_packet[8:udp_len]
     try:
         (
             op,
@@ -490,10 +487,8 @@ def _open_wakeup_pair():
     except OSError:
         for s in (r, w):
             if s is not None:
-                try:
+                with contextlib.suppress(OSError):
                     s.close()
-                except OSError:
-                    pass
         return None, None
 
 
@@ -595,11 +590,124 @@ class RawNetbootServerBase:
 
         raise exhausted_cls(exhausted_msg)
 
+    def _is_stopping(self):
+        return self._stop_event.is_set() or self._closed
+
+    def _setup_selector(self, sock):
+        if _socket_fileno(sock) is None:
+            return None, None, None
+        selector = selectors.DefaultSelector()
+        wake_r = None
+        wake_w = None
+        try:
+            selector.register(sock, selectors.EVENT_READ, data="sock")
+            wake_r, wake_w = _open_wakeup_pair()
+            if wake_r is not None:
+                selector.register(wake_r, selectors.EVENT_READ, data="wake")
+                with self._lock:
+                    self._wakeup_w = wake_w
+            return selector, wake_r, wake_w
+        except BaseException:
+            self._teardown_selector(selector, wake_r, wake_w)
+            raise
+
+    def _teardown_selector(self, selector, wake_r, wake_w):
+        with self._lock:
+            self._wakeup_w = None
+        if selector is not None:
+            with contextlib.suppress(OSError):
+                selector.close()
+        for s in (wake_r, wake_w):
+            if s is not None:
+                with contextlib.suppress(OSError):
+                    s.close()
+
+    @staticmethod
+    def _drain_wakeup(wake_r):
+        with contextlib.suppress(OSError):
+            while wake_r.recv(256):
+                pass
+
+    def _process_selector_events(self, events, wake_r):
+        sock_ready = False
+        for key, _mask in events:
+            if key.data == "wake":
+                self._drain_wakeup(wake_r)
+            elif key.data == "sock":
+                sock_ready = True
+        return sock_ready
+
+    def _wait_for_socket(self, selector, wake_r, logger):
+        try:
+            events = selector.select(timeout=_SELECT_TIMEOUT_SECS)
+        except InterruptedError:
+            return "retry"
+        except (OSError, ValueError) as exc:
+            if self._is_stopping():
+                return "stop"
+            if isinstance(exc, OSError) and exc.errno in _TRANSIENT_RECV_ERRNOS:
+                logger.warning(
+                    "Transient socket wait error on %s: %s; retrying",
+                    self.interface,
+                    exc,
+                )
+                self._stop_event.wait(_RECV_ERROR_BACKOFF_SECS)
+                return "retry"
+            raise
+
+        if not events:
+            return "retry"
+        sock_ready = self._process_selector_events(events, wake_r)
+        if self._is_stopping():
+            return "stop"
+        return "ready" if sock_ready else "retry"
+
+    def _recv_packet(self, sock, use_nonblocking, logger):
+        try:
+            if use_nonblocking and hasattr(socket, "MSG_DONTWAIT"):
+                data = sock.recv(4096, socket.MSG_DONTWAIT)
+            else:
+                data = sock.recv(4096)
+        except (TimeoutError, BlockingIOError, InterruptedError):
+            return None, False
+        except OSError as exc:
+            if self._is_stopping():
+                return None, True
+            if exc.errno in _TRANSIENT_RECV_ERRNOS:
+                logger.warning(
+                    "Transient socket receive error on %s: %s; retrying",
+                    self.interface,
+                    exc,
+                )
+                self._stop_event.wait(_RECV_ERROR_BACKOFF_SECS)
+                return None, False
+            logger.error(
+                "Fatal socket receive error on %s: %s",
+                self.interface,
+                exc,
+            )
+            raise
+
+        if not data:
+            return None, self._is_stopping()
+        return data, False
+
+    @staticmethod
+    def _dispatch_packet(data, dispatch_fn, ignore_errors, error_label, logger):
+        try:
+            dispatch_fn(data)
+        except ignore_errors:
+            return
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:
+            logger.exception("Error while handling %s; continuing", error_label)
+
     def _serve_loop(
         self, logger, start_message, dispatch_fn, ignore_errors, error_label
     ):
         with self._lock:
-            if self._closed or self._stop_event.is_set() or self.sock is None:
+            if self._is_stopping() or self.sock is None:
                 return
             self._serving = True
             self._serve_thread = threading.current_thread()
@@ -609,114 +717,32 @@ class RawNetbootServerBase:
         wake_r = None
         wake_w = None
         try:
-            sock = self.sock
-            if _socket_fileno(sock) is not None:
-                selector = selectors.DefaultSelector()
-                selector.register(sock, selectors.EVENT_READ, data="sock")
-                wake_r, wake_w = _open_wakeup_pair()
-                if wake_r is not None:
-                    selector.register(wake_r, selectors.EVENT_READ, data="wake")
-                    with self._lock:
-                        self._wakeup_w = wake_w
-
+            selector, wake_r, wake_w = self._setup_selector(self.sock)
             logger.info(start_message, self.interface)
 
-            while not self._stop_event.is_set() and not self._closed:
+            while not self._is_stopping():
                 sock = self.sock
                 if sock is None:
                     break
 
                 if selector is not None:
-                    try:
-                        events = selector.select(timeout=_SELECT_TIMEOUT_SECS)
-                    except InterruptedError:
-                        continue
-                    except (OSError, ValueError) as exc:
-                        if self._stop_event.is_set() or self._closed:
-                            break
-                        if (
-                            isinstance(exc, OSError)
-                            and exc.errno in _TRANSIENT_RECV_ERRNOS
-                        ):
-                            logger.warning(
-                                "Transient socket wait error on %s: %s; retrying",
-                                self.interface,
-                                exc,
-                            )
-                            self._stop_event.wait(_RECV_ERROR_BACKOFF_SECS)
-                            continue
-                        raise
-
-                    if not events:
-                        continue
-
-                    sock_ready = False
-                    for key, _mask in events:
-                        if key.data == "wake":
-                            try:
-                                while wake_r.recv(256):
-                                    pass
-                            except OSError:
-                                pass
-                        elif key.data == "sock":
-                            sock_ready = True
-                    if self._stop_event.is_set() or self._closed:
+                    status = self._wait_for_socket(selector, wake_r, logger)
+                    if status == "stop":
                         break
-                    if not sock_ready:
+                    if status != "ready":
                         continue
 
-                try:
-                    if selector is not None and hasattr(socket, "MSG_DONTWAIT"):
-                        data = sock.recv(4096, socket.MSG_DONTWAIT)
-                    else:
-                        data = sock.recv(4096)
-                except (TimeoutError, BlockingIOError, InterruptedError):
-                    continue
-                except OSError as exc:
-                    if self._stop_event.is_set() or self._closed:
-                        break
-                    if exc.errno in _TRANSIENT_RECV_ERRNOS:
-                        logger.warning(
-                            "Transient socket receive error on %s: %s; retrying",
-                            self.interface,
-                            exc,
-                        )
-                        self._stop_event.wait(_RECV_ERROR_BACKOFF_SECS)
-                        continue
-                    logger.error(
-                        "Fatal socket receive error on %s: %s",
-                        self.interface,
-                        exc,
-                    )
-                    raise
-
-                if not data:
-                    if self._stop_event.is_set() or self._closed:
-                        break
+                data, stop = self._recv_packet(sock, selector is not None, logger)
+                if stop:
+                    break
+                if data is None:
                     continue
 
-                try:
-                    dispatch_fn(data)
-                except ignore_errors:
-                    continue
-                except (KeyboardInterrupt, SystemExit):
-                    raise
-                except Exception:
-                    logger.exception("Error while handling %s; continuing", error_label)
+                self._dispatch_packet(
+                    data, dispatch_fn, ignore_errors, error_label, logger
+                )
         finally:
-            with self._lock:
-                self._wakeup_w = None
-            if selector is not None:
-                try:
-                    selector.close()
-                except OSError:
-                    pass
-            for s in (wake_r, wake_w):
-                if s is not None:
-                    try:
-                        s.close()
-                    except OSError:
-                        pass
+            self._teardown_selector(selector, wake_r, wake_w)
             with self._lock:
                 self._serving = False
                 self._serve_thread = None
@@ -728,10 +754,8 @@ class RawNetbootServerBase:
         with self._lock:
             wake_w = self._wakeup_w
             if wake_w is not None:
-                try:
+                with contextlib.suppress(OSError):
                     wake_w.send(b"\x01")
-                except OSError:
-                    pass
             should_wait = (
                 self._serving and threading.current_thread() is not self._serve_thread
             )
@@ -746,10 +770,8 @@ class RawNetbootServerBase:
             sock = self.sock
             self.sock = None
         if sock is not None:
-            try:
+            with contextlib.suppress(OSError):
                 sock.close()
-            except OSError:
-                pass
 
     server_close = close
 

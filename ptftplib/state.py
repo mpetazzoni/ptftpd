@@ -16,6 +16,7 @@
 # You should have received a copy of the GNU General Public License
 # along with pTFTPd.  If not, see <http://www.gnu.org/licenses/>.
 
+import contextlib
 import errno
 import io
 import os
@@ -294,10 +295,8 @@ class TFTPState:
         }
 
     def __del__(self):
-        try:
+        with contextlib.suppress(Exception):
             self.close_file()
-        except Exception:  # noqa: BLE001, S110 - best effort cleanup
-            pass
 
     def __str__(self):
         op = proto.TFTP_OPS.get(self.op, self.op)
@@ -461,6 +460,42 @@ class TFTPState:
             return data
         return bytes(out)
 
+    @staticmethod
+    def _read_into_slice(readinto, mv, blksize):
+        total = 0
+        while total < blksize:
+            sub = mv if total == 0 else mv[total:]
+            try:
+                n = readinto(sub)
+            except (TypeError, io.UnsupportedOperation, NotImplementedError):
+                return total, True
+            finally:
+                if sub is not mv:
+                    sub.release()
+            if n is None:
+                return total, True
+            if n == 0:
+                return total, False
+            total += n
+        return total, False
+
+    def _build_data_packet_readinto(self, blocknum, blksize, readinto):
+        buf = bytearray(4 + blksize)
+        struct.pack_into("!HH", buf, 0, proto.OP_DATA, blocknum)
+        with memoryview(buf) as root_mv, root_mv[4:] as mv:
+            total, fallback = self._read_into_slice(readinto, mv, blksize)
+        if fallback:
+            if total == 0:
+                return None
+            rem = _read_exact(self.file, blksize - total)
+            if rem:
+                buf[4 + total : 4 + total + len(rem)] = rem
+                total += len(rem)
+        if total < blksize:
+            del buf[4 + total :]
+        proto._log_data(">", blocknum, total)
+        return buf, total
+
     def _build_next_data_packet(self, blocknum, blksize):
         """Build the next DATA packet for ``blocknum``.
 
@@ -473,49 +508,9 @@ class TFTPState:
 
         readinto = getattr(self.file, "readinto", None)
         if readinto is not None:
-            buf = bytearray(4 + blksize)
-            struct.pack_into("!HH", buf, 0, proto.OP_DATA, blocknum)
-            total = 0
-            fallback = False
-            with memoryview(buf) as root_mv:
-                mv = root_mv[4:]
-                try:
-                    while total < blksize:
-                        sub = mv if total == 0 else mv[total:]
-                        try:
-                            n = readinto(sub)
-                        except (
-                            TypeError,
-                            io.UnsupportedOperation,
-                            NotImplementedError,
-                        ):
-                            fallback = True
-                            break
-                        finally:
-                            if sub is not mv:
-                                sub.release()
-                        if n is None:
-                            fallback = True
-                            break
-                        if n == 0:
-                            break
-                        total += n
-                finally:
-                    mv.release()
-            if not fallback:
-                if total < blksize:
-                    del buf[4 + total :]
-                proto._log_data(">", blocknum, total)
-                return buf, total
-            if total > 0:
-                rem = _read_exact(self.file, blksize - total)
-                if rem:
-                    buf[4 + total : 4 + total + len(rem)] = rem
-                    total += len(rem)
-                if total < blksize:
-                    del buf[4 + total :]
-                proto._log_data(">", blocknum, total)
-                return buf, total
+            result = self._build_data_packet_readinto(blocknum, blksize, readinto)
+            if result is not None:
+                return result
 
         data = _read_exact(self.file, blksize)
         return proto.TFTPHelper.createDATA(blocknum, data), len(data)
@@ -553,6 +548,57 @@ class TFTPState:
 
         return packets
 
+    def _ack_empty_window(self, num):
+        if num == 0:
+            self.ping()
+            self.progress_seq += 1
+            self.last_acked = 0
+            self._dup_ack_retransmitted = False
+            return self._fill_window()
+        if num == self.last_acked:
+            return []
+        return self._error_packets(proto.ERROR_ILLEGAL_OP)
+
+    def _ack_in_window(self, index, num):
+        self.ping()
+        self.progress_seq += 1
+        for _blocknum, packet in self._sent[: index + 1]:
+            self.acked_bytes += max(0, len(packet) - 4)
+        del self._sent[: index + 1]
+        self.last_acked = num
+        self._dup_ack_retransmitted = False
+        if (
+            self._final_block is not None
+            and num == self._final_block
+            and not self._sent
+        ):
+            self.done = True
+            self.close_file()
+            return []
+        if self.state == STATE_SEND:
+            return self._fill_window()
+        return []
+
+    def _ack_out_of_window(self, num):
+        # Not in the current window: duplicate old ACK?  The negotiated
+        # window is capped well below _BLOCK_HALF, so in-flight block
+        # numbers and future ACKs cannot wrap into the duplicate range.
+        is_duplicate = num == self.last_acked or (
+            ((num - self.last_acked) & proto.TFTP_PACKETNUM_MASK) >= _BLOCK_HALF
+        )
+        if not is_duplicate:
+            return self._error_packets(proto.ERROR_ILLEGAL_OP)
+
+        # Retransmit the current unacknowledged window rather than advancing
+        # the stream (fixes issue #30).  Only do this once per acknowledged
+        # window so duplicate ACK storms cannot cause a retransmission
+        # amplification loop.  Do not refresh activity timers or retry
+        # counters for duplicate ACKs.
+        if self._dup_ack_retransmitted:
+            return []
+        self._dup_ack_retransmitted = True
+        return self.retransmit_packets()
+
     def ack_received(self, num):
         """Handle an ACK received by the sending side.
 
@@ -567,80 +613,23 @@ class TFTPState:
         """
         if self.state == STATE_SEND_OACK:
             if num != 0:
-                self.state = STATE_ERROR
-                self.error = proto.ERROR_ILLEGAL_OP
-                return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
+                return self._error_packets(proto.ERROR_ILLEGAL_OP)
             self.ping()
             self.progress_seq += 1
             self.state = STATE_SEND
             return self._fill_window()
 
         if self.state not in (STATE_SEND, STATE_SEND_LAST):
-            self.state = STATE_ERROR
-            self.error = proto.ERROR_ILLEGAL_OP
-            return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
+            return self._error_packets(proto.ERROR_ILLEGAL_OP)
 
         if not self._sent:
-            if num == 0:
-                self.ping()
-                self.progress_seq += 1
-                self.last_acked = 0
-                self._dup_ack_retransmitted = False
-                return self._fill_window()
-            if num == self.last_acked:
-                return []
-            self.state = STATE_ERROR
-            self.error = proto.ERROR_ILLEGAL_OP
-            return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
+            return self._ack_empty_window(num)
 
-        index = None
         for i, (blocknum, _packet) in enumerate(self._sent):
             if blocknum == num:
-                index = i
-                break
+                return self._ack_in_window(i, num)
 
-        if index is not None:
-            self.ping()
-            self.progress_seq += 1
-            for _blocknum, packet in self._sent[: index + 1]:
-                self.acked_bytes += max(0, len(packet) - 4)
-            del self._sent[: index + 1]
-            self.last_acked = num
-            self._dup_ack_retransmitted = False
-            if (
-                self._final_block is not None
-                and num == self._final_block
-                and not self._sent
-            ):
-                self.done = True
-                self.close_file()
-                return []
-            if self.state == STATE_SEND:
-                return self._fill_window()
-            return []
-
-        # Not in the current window: duplicate old ACK?  The negotiated
-        # window is capped well below _BLOCK_HALF, so in-flight block
-        # numbers and future ACKs cannot wrap into the duplicate range.
-        is_duplicate = num == self.last_acked
-        if not is_duplicate:
-            diff = (num - self.last_acked) & proto.TFTP_PACKETNUM_MASK
-            is_duplicate = diff >= _BLOCK_HALF
-
-        if is_duplicate:
-            # Retransmit the current unacknowledged window rather than
-            # advancing the stream (fixes issue #30).  Only do this once per
-            # acknowledged window so duplicate ACK storms cannot cause a
-            # retransmission amplification loop.  Do not refresh activity
-            # timers or retry counters for duplicate ACKs.
-            if self._dup_ack_retransmitted:
-                return []
-            self._dup_ack_retransmitted = True
-            return self.retransmit_packets()
-
-        self.state = STATE_ERROR
-        self.error = proto.ERROR_ILLEGAL_OP
-        return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
+        return self._ack_out_of_window(num)
 
     # ------------------------------------------------------------------
     # Receiving side (server receiving a WRQ, or client download)
@@ -660,16 +649,79 @@ class TFTPState:
         # Order matters: decode CRLF before CR NUL so CR NUL LF becomes CR LF.
         return buf.replace(b"\r\n", b"\n").replace(b"\r\x00", b"\r")
 
+    def _accept_data_block(self, num, data, blksize):
+        final = len(data) < blksize
+        if self.mode == "netascii":
+            write_data = self._decode_netascii_piece(data, final=final)
+        elif (
+            isinstance(data, memoryview)
+            and self.file is not None
+            and not _can_write_memoryview(self.file)
+        ):
+            write_data = data.tobytes()
+        else:
+            write_data = data
+
+        try:
+            if self.file is not None and write_data:
+                _write_all(self.file, write_data)
+            self.filesize += len(write_data)
+        except OSError as exc:
+            self.close_file()
+            code = (
+                proto.ERROR_DISK_FULL
+                if exc.errno == errno.ENOSPC
+                else proto.ERROR_UNDEF
+            )
+            return self._error_packets(code)
+
+        self.ping()
+        self.progress_seq += 1
+        self.total_packets += 1
+        self._last_received = num
+        self._ack_count += 1
+
+        if final:
+            self.packetnum = num
+            self.done = True
+            self.state = STATE_RECV
+            self.remove_on_purge = False
+            self.close_file()
+            self._ack_count = 0
+            self._last_ack_sent = num
+            return [proto.TFTPHelper.createACK(num)]
+
+        self.packetnum = (num + 1) & proto.TFTP_PACKETNUM_MASK
+        if self._ack_count >= self.windowsize:
+            self._ack_count = 0
+            self._last_ack_sent = num
+            return [proto.TFTPHelper.createACK(num)]
+        return []
+
+    def _handle_duplicate_data(self, num):
+        # Duplicate or already-received block: re-acknowledge without
+        # writing the data again or refreshing activity timers.  Only
+        # re-send the ACK for the block that was actually acknowledged
+        # (the end of the previous window), to avoid ACK storms on
+        # window retransmissions.
+        if (
+            self._ack_count == 0
+            and self._last_ack_sent is not None
+            and num == self._last_ack_sent
+        ):
+            return [proto.TFTPHelper.createACK(self._last_ack_sent)]
+        if self._last_received is None and self._initial_response is not None:
+            return [self._initial_response]
+        return []
+
     def handle_data(self, num, data):
         """Handle a DATA packet received by the receiving side.
 
         Returns the list of packets to send in response (ACK(s) or an ERROR
         if writing failed).
         """
-        if self.state not in (STATE_RECV,):
-            self.state = STATE_ERROR
-            self.error = proto.ERROR_ILLEGAL_OP
-            return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
+        if self.state != STATE_RECV:
+            return self._error_packets(proto.ERROR_ILLEGAL_OP)
 
         if self.done:
             if num == self.packetnum:
@@ -678,78 +730,16 @@ class TFTPState:
 
         blksize = self.blksize
         if len(data) > blksize:
-            self.state = STATE_ERROR
-            self.error = proto.ERROR_ILLEGAL_OP
-            return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
+            return self._error_packets(proto.ERROR_ILLEGAL_OP)
 
         if self.packetnum is None:
             self.packetnum = 1
 
-        expected = self.packetnum
-        diff = (num - expected) & proto.TFTP_PACKETNUM_MASK
-
+        diff = (num - self.packetnum) & proto.TFTP_PACKETNUM_MASK
         if diff == 0:
-            final = len(data) < blksize
-            if self.mode == "netascii":
-                write_data = self._decode_netascii_piece(data, final=final)
-            elif (
-                isinstance(data, memoryview)
-                and self.file is not None
-                and not _can_write_memoryview(self.file)
-            ):
-                write_data = data.tobytes()
-            else:
-                write_data = data
-
-            try:
-                if self.file is not None and write_data:
-                    _write_all(self.file, write_data)
-                self.filesize += len(write_data)
-            except OSError as exc:
-                self.close_file()
-                if exc.errno == errno.ENOSPC:
-                    return self._error_packets(proto.ERROR_DISK_FULL)
-                return self._error_packets(proto.ERROR_UNDEF)
-
-            self.ping()
-            self.progress_seq += 1
-            self.total_packets += 1
-            self._last_received = num
-            self._ack_count += 1
-            windowsize = self.windowsize
-
-            if final:
-                self.packetnum = num
-                self.done = True
-                self.state = STATE_RECV
-                self.remove_on_purge = False
-                self.close_file()
-                self._ack_count = 0
-                self._last_ack_sent = num
-                return [proto.TFTPHelper.createACK(num)]
-
-            self.packetnum = (num + 1) & proto.TFTP_PACKETNUM_MASK
-            if self._ack_count >= windowsize:
-                self._ack_count = 0
-                self._last_ack_sent = num
-                return [proto.TFTPHelper.createACK(num)]
-            return []
-
+            return self._accept_data_block(num, data, blksize)
         if diff >= _BLOCK_HALF:
-            # Duplicate or already-received block: re-acknowledge without
-            # writing the data again or refreshing activity timers.  Only
-            # re-send the ACK for the block that was actually acknowledged
-            # (the end of the previous window), to avoid ACK storms on
-            # window retransmissions.
-            if (
-                self._ack_count == 0
-                and self._last_ack_sent is not None
-                and num == self._last_ack_sent
-            ):
-                return [proto.TFTPHelper.createACK(self._last_ack_sent)]
-            if self._last_received is None and self._initial_response is not None:
-                return [self._initial_response]
-            return []
+            return self._handle_duplicate_data(num)
 
         # Out-of-order future packet: ignore it, the sender will retransmit;
         # do not refresh timers or retry counters for it.

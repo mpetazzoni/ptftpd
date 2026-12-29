@@ -76,5 +76,14 @@ addopts = "-ra"
 [tool.ruff]
 target-version = "py311"
 
+[tool.ruff.lint]
+extend-select = ["C901"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["C901"]
+
 [tool.uv]
 required-version = ">=0.13.5,<0.14"

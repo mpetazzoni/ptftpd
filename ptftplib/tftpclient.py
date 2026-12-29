@@ -42,6 +42,7 @@ library::
 """
 
 import argparse
+import contextlib
 import errno
 import io
 import math
@@ -213,10 +214,8 @@ class UDPMessageSocket:
         if self._recv_mv is not None:
             self._recv_mv.release()
             self._recv_mv = None
-        try:
+        with contextlib.suppress(OSError):
             self._sock.close()
-        except OSError:
-            pass
 
     def recvfrom_view(self):
         nbytes, addr = self._sock.recvfrom_into(self._recv_buf)
@@ -422,6 +421,143 @@ class TFTPClient:
             packets = [self._last_request]
         return self._normalize_packets(packets)
 
+    def _fail_os_error(self, peer_state, exc):
+        self._set_error(str(exc), os_errno=getattr(exc, "errno", None))
+        peer_state.state = state.STATE_ERROR
+
+    def _send_unknown_tid_error(self, addr):
+        with contextlib.suppress(OSError):
+            self.sock.send(proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID), addr)
+
+    def _retransmit_once(self, peer_state, peer_ip, peer_port):
+        self._retries_used += 1
+        target = (
+            (peer_ip, peer_state.tid)
+            if peer_state.tid is not None
+            else (peer_ip, peer_port)
+        )
+        try:
+            self._send_packets(self._retransmit_packets(peer_state), target)
+        except OSError as exc:
+            self._fail_os_error(peer_state, exc)
+            return False
+        return True
+
+    def _receive_transfer_packet(self, recv_fn, peer_state, wait):
+        self.sock.settimeout(wait)
+        try:
+            request, addr = recv_fn()
+            return request, addr, False
+        except TimeoutError:
+            return None, None, False
+        except OSError as exc:
+            self._fail_os_error(peer_state, exc)
+            return None, None, True
+
+    def _handle_incoming_packet(self, peer_state, peer_ip, request, addr):
+        try:
+            # Validate the source TID: initial responses may come from a
+            # server-chosen port, subsequent packets must match it exactly.
+            if addr[0] != peer_ip or (
+                peer_state.tid is not None and addr[1] != peer_state.tid
+            ):
+                self._send_unknown_tid_error(addr)
+                return None, False
+
+            progress_before = peer_state.progress_seq
+            response = self._process_packet(peer_state, request)
+        finally:
+            if isinstance(request, memoryview):
+                request.release()
+
+        progressed = peer_state.progress_seq != progress_before
+        if peer_state.tid is None and (progressed or self.error):
+            peer_state.tid = addr[1]
+            self._log(f"Communicating with {self.peer[0]}:{peer_state.tid}.")
+        return response, progressed
+
+    def _send_transfer_response(self, peer_state, peer_ip, addr_port, response):
+        target = (
+            (peer_ip, peer_state.tid)
+            if peer_state.tid is not None
+            else (peer_ip, addr_port)
+        )
+        try:
+            self._send_packets(response, target)
+        except OSError as exc:
+            self._fail_os_error(peer_state, exc)
+            return False
+        return True
+
+    def _check_transfer_timers(
+        self, peer_state, peer_ip, peer_port, now, next_retransmit, deadline
+    ):
+        if now >= next_retransmit and self._retries_used >= self.retries:
+            self._set_error("Connection timed out.")
+            peer_state.state = state.STATE_ERROR
+            return "stop"
+        if now >= deadline:
+            self._set_error("Transfer deadline exceeded.")
+            peer_state.state = state.STATE_ERROR
+            return "stop"
+        if now >= next_retransmit:
+            if not self._retransmit_once(peer_state, peer_ip, peer_port):
+                return "stop"
+            return "retransmitted"
+        return None
+
+    def _transfer_loop(self, peer_state, peer_ip, peer_port):
+        effective_timeout = self.timeout
+        stall_budget = effective_timeout * max(1, self.retries + 1)
+        now = time.monotonic()
+        deadline = now + stall_budget
+        next_retransmit = now + effective_timeout
+        recv_fn = getattr(self.sock, "recvfrom_view", self.sock.recvfrom)
+
+        while not peer_state.done:
+            now = time.monotonic()
+            timer_action = self._check_transfer_timers(
+                peer_state, peer_ip, peer_port, now, next_retransmit, deadline
+            )
+            if timer_action == "stop":
+                break
+            if timer_action == "retransmitted":
+                next_retransmit = time.monotonic() + effective_timeout
+                continue
+
+            wait = max(0.001, min(next_retransmit, deadline) - now)
+            request, addr, failed = self._receive_transfer_packet(
+                recv_fn, peer_state, wait
+            )
+            if failed:
+                break
+            if request is None:
+                continue
+
+            response, progressed = self._handle_incoming_packet(
+                peer_state, peer_ip, request, addr
+            )
+            new_timeout = peer_state.get_timeout(self.timeout)
+            if new_timeout != effective_timeout:
+                effective_timeout = new_timeout
+                stall_budget = effective_timeout * max(1, self.retries + 1)
+
+            if progressed:
+                # Only real in-window progress resets retries and the stall
+                # deadline; duplicate or future packets must not keep the
+                # transfer alive forever.
+                self._retries_used = 0
+                now = time.monotonic()
+                deadline = now + stall_budget
+                next_retransmit = now + effective_timeout
+
+            if response and not self._send_transfer_response(
+                peer_state, peer_ip, addr[1], response
+            ):
+                break
+            if self.error or peer_state.state == state.STATE_ERROR:
+                break
+
     def _run_transfer(self, peer_state, initial_packet):
         self._ensure_socket()
         self.error = False
@@ -435,126 +571,18 @@ class TFTPClient:
 
         try:
             peer_ip, peer_port = self._resolve_peer()
-        except OSError as exc:
-            self._set_error(str(exc), os_errno=getattr(exc, "errno", None))
-            peer_state.state = state.STATE_ERROR
-            return
-
-        effective_timeout = self.timeout
-        self.sock.settimeout(effective_timeout)
-        try:
+            self.sock.settimeout(self.timeout)
             self.sock.send(initial_packet, (peer_ip, peer_port))
         except OSError as exc:
-            self._set_error(str(exc), os_errno=getattr(exc, "errno", None))
-            peer_state.state = state.STATE_ERROR
+            self._fail_os_error(peer_state, exc)
             return
 
-        stall_budget = effective_timeout * max(1, self.retries + 1)
-        now = time.monotonic()
-        deadline = now + stall_budget
-        next_retransmit = now + effective_timeout
-        recv_fn = getattr(self.sock, "recvfrom_view", self.sock.recvfrom)
-
         try:
-            while not peer_state.done:
-                now = time.monotonic()
-                if now >= next_retransmit and self._retries_used >= self.retries:
-                    self._set_error("Connection timed out.")
-                    peer_state.state = state.STATE_ERROR
-                    break
-                if now >= deadline:
-                    self._set_error("Transfer deadline exceeded.")
-                    peer_state.state = state.STATE_ERROR
-                    break
-                if now >= next_retransmit:
-                    self._retries_used += 1
-                    target = (
-                        (peer_ip, peer_state.tid)
-                        if peer_state.tid is not None
-                        else (peer_ip, peer_port)
-                    )
-                    try:
-                        self._send_packets(self._retransmit_packets(peer_state), target)
-                    except OSError as exc:
-                        self._set_error(str(exc), os_errno=getattr(exc, "errno", None))
-                        peer_state.state = state.STATE_ERROR
-                        break
-                    next_retransmit = time.monotonic() + effective_timeout
-                    continue
-
-                wait = max(0.001, min(next_retransmit, deadline) - now)
-                self.sock.settimeout(wait)
-                try:
-                    request, addr = recv_fn()
-                except TimeoutError:
-                    continue
-                except OSError as exc:
-                    self._set_error(str(exc), os_errno=getattr(exc, "errno", None))
-                    peer_state.state = state.STATE_ERROR
-                    break
-
-                try:
-                    # Validate the source TID: initial responses may come from a
-                    # server-chosen port, subsequent packets must match it
-                    # exactly.
-                    if addr[0] != peer_ip or (
-                        peer_state.tid is not None and addr[1] != peer_state.tid
-                    ):
-                        try:
-                            self.sock.send(
-                                proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID),
-                                addr,
-                            )
-                        except OSError:
-                            pass
-                        continue
-
-                    progress_before = peer_state.progress_seq
-                    response = self._process_packet(peer_state, request)
-                finally:
-                    if isinstance(request, memoryview):
-                        request.release()
-
-                progressed = peer_state.progress_seq != progress_before
-                if peer_state.tid is None and (progressed or self.error):
-                    peer_state.tid = addr[1]
-                    self._log(f"Communicating with {self.peer[0]}:{peer_state.tid}.")
-
-                new_timeout = peer_state.get_timeout(self.timeout)
-                if new_timeout != effective_timeout:
-                    effective_timeout = new_timeout
-                    stall_budget = effective_timeout * max(1, self.retries + 1)
-
-                if progressed:
-                    # Only real in-window progress resets retries and the stall
-                    # deadline; duplicate or future packets must not keep the
-                    # transfer alive forever.
-                    self._retries_used = 0
-                    now = time.monotonic()
-                    deadline = now + stall_budget
-                    next_retransmit = now + effective_timeout
-
-                if response:
-                    target = (
-                        (peer_ip, peer_state.tid)
-                        if peer_state.tid is not None
-                        else (peer_ip, addr[1])
-                    )
-                    try:
-                        self._send_packets(response, target)
-                    except OSError as exc:
-                        self._set_error(str(exc), os_errno=getattr(exc, "errno", None))
-                        peer_state.state = state.STATE_ERROR
-                        break
-
-                if self.error or peer_state.state == state.STATE_ERROR:
-                    break
+            self._transfer_loop(peer_state, peer_ip, peer_port)
         finally:
             if self.sock is not None:
-                try:
+                with contextlib.suppress(OSError):
                     self.sock.settimeout(self.timeout)
-                except OSError:
-                    pass
 
         if (
             peer_state.done
@@ -565,6 +593,29 @@ class TFTPClient:
             self._dally_after_download(peer_state, peer_ip)
 
         self.PTFTP_STATE = peer_state
+
+    def _handle_dally_packet(self, peer_state, peer_ip, request, addr):
+        try:
+            if addr[0] != peer_ip or addr[1] != peer_state.tid:
+                self._send_unknown_tid_error(addr)
+                return None, False
+            if len(request) < proto.TFTP_OPCODE_LEN:
+                return None, False
+            opcode = struct.unpack_from("!H", request, 0)[0]
+            if opcode == proto.OP_ERROR:
+                return None, True
+            if opcode != proto.OP_DATA or len(request) < 4:
+                return None, False
+            num = struct.unpack_from("!H", request, 2)[0]
+            payload = request[4:]
+            try:
+                return peer_state.handle_data(num, payload), False
+            finally:
+                if isinstance(payload, memoryview):
+                    payload.release()
+        finally:
+            if isinstance(request, memoryview):
+                request.release()
 
     def _dally_after_download(self, peer_state, peer_ip):
         """Stay up briefly after the final ACK to re-ACK a retransmitted
@@ -584,33 +635,11 @@ class TFTPClient:
                     request, addr = recv_fn()
                 except (TimeoutError, OSError):
                     break
-                try:
-                    if addr[0] != peer_ip or addr[1] != peer_state.tid:
-                        try:
-                            self.sock.send(
-                                proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID),
-                                addr,
-                            )
-                        except OSError:
-                            pass
-                        continue
-                    if len(request) < proto.TFTP_OPCODE_LEN:
-                        continue
-                    opcode = struct.unpack_from("!H", request, 0)[0]
-                    if opcode == proto.OP_ERROR:
-                        break
-                    if opcode != proto.OP_DATA or len(request) < 4:
-                        continue
-                    num = struct.unpack_from("!H", request, 2)[0]
-                    payload = request[4:]
-                    try:
-                        packets = peer_state.handle_data(num, payload)
-                    finally:
-                        if isinstance(payload, memoryview):
-                            payload.release()
-                finally:
-                    if isinstance(request, memoryview):
-                        request.release()
+                packets, stop = self._handle_dally_packet(
+                    peer_state, peer_ip, request, addr
+                )
+                if stop:
+                    break
                 if packets:
                     try:
                         self._send_packets(packets, (peer_ip, peer_state.tid))
@@ -620,63 +649,60 @@ class TFTPClient:
             if self.sock is not None:
                 self.sock.settimeout(self.timeout)
 
-    def _process_packet(self, peer_state, request):
-        n = len(request)
-        if n < proto.TFTP_OPCODE_LEN:
+    def _fail_protocol(self, peer_state, message, code, error_packet=True):
+        self._set_error(message, code)
+        peer_state.state = state.STATE_ERROR
+        peer_state.error = code
+        if error_packet:
+            return [proto.TFTPHelper.createERROR(code)]
+        return None
+
+    def _process_data_packet(self, peer_state, request, n):
+        if n < 4:
             return None
-
-        opcode = struct.unpack_from("!H", request, 0)[0]
-        if not opcode:
-            self._set_error("Invalid TFTP packet.", proto.ERROR_ILLEGAL_OP)
-            peer_state.state = state.STATE_ERROR
-            peer_state.error = proto.ERROR_ILLEGAL_OP
-            return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
-
-        if opcode == proto.OP_DATA:
-            if n < 4:
-                return None
-            num = struct.unpack_from("!H", request, 2)[0]
-            payload = request[4:]
-            proto._log_data("<", num, len(payload))
-            try:
-                return self._handle_data(peer_state, num, payload)
-            except Exception as exc:  # noqa: BLE001 - protocol errors must not crash
-                l.exception("Error processing TFTP packet")
-                self._set_error(str(exc), proto.ERROR_UNDEF)
-                peer_state.state = state.STATE_ERROR
-                peer_state.error = proto.ERROR_UNDEF
-                return None
-            finally:
-                if isinstance(payload, memoryview):
-                    payload.release()
-
-        if opcode == proto.OP_ACK:
-            if n != 4:
-                return None
-            num = struct.unpack_from("!H", request, 2)[0]
-            proto._log_ack("<", num)
-            try:
-                return self._handle_ack(peer_state, num)
-            except Exception as exc:  # noqa: BLE001 - protocol errors must not crash
-                l.exception("Error processing TFTP packet")
-                self._set_error(str(exc), proto.ERROR_UNDEF)
-                peer_state.state = state.STATE_ERROR
-                peer_state.error = proto.ERROR_UNDEF
-                return None
-
-        if opcode not in proto.TFTP_OPS:
-            self._set_error(
-                f"Unknown or unsupported operation {opcode}!", proto.ERROR_ILLEGAL_OP
+        num = struct.unpack_from("!H", request, 2)[0]
+        payload = request[4:]
+        proto._log_data("<", num, len(payload))
+        try:
+            return self._handle_data(peer_state, num, payload)
+        except Exception as exc:  # noqa: BLE001 - protocol errors must not crash
+            l.exception("Error processing TFTP packet")
+            return self._fail_protocol(
+                peer_state, str(exc), proto.ERROR_UNDEF, error_packet=False
             )
-            peer_state.state = state.STATE_ERROR
-            peer_state.error = proto.ERROR_ILLEGAL_OP
-            return [proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP)]
+        finally:
+            if isinstance(payload, memoryview):
+                payload.release()
+
+    def _process_ack_packet(self, peer_state, request, n):
+        if n != 4:
+            return None
+        num = struct.unpack_from("!H", request, 2)[0]
+        proto._log_ack("<", num)
+        try:
+            return self._handle_ack(peer_state, num)
+        except Exception as exc:  # noqa: BLE001 - protocol errors must not crash
+            l.exception("Error processing TFTP packet")
+            return self._fail_protocol(
+                peer_state, str(exc), proto.ERROR_UNDEF, error_packet=False
+            )
+
+    def _process_other_packet(self, peer_state, opcode, request):
+        if opcode not in proto.TFTP_OPS:
+            return self._fail_protocol(
+                peer_state,
+                f"Unknown or unsupported operation {opcode}!",
+                proto.ERROR_ILLEGAL_OP,
+            )
 
         handler = getattr(self, "serve" + proto.TFTP_OPS[opcode], None)
         if handler is None:
-            self._set_error("Operation not supported.", proto.ERROR_UNDEF)
-            peer_state.state = state.STATE_ERROR
-            peer_state.error = proto.ERROR_UNDEF
+            self._fail_protocol(
+                peer_state,
+                "Operation not supported.",
+                proto.ERROR_UNDEF,
+                error_packet=False,
+            )
             return [
                 proto.TFTPHelper.createERROR(
                     proto.ERROR_UNDEF, "Operation not supported."
@@ -694,15 +720,45 @@ class TFTPClient:
             return None
         except Exception as exc:  # noqa: BLE001 - protocol errors must not crash
             l.exception("Error processing TFTP packet")
-            self._set_error(str(exc), proto.ERROR_UNDEF)
-            peer_state.state = state.STATE_ERROR
-            peer_state.error = proto.ERROR_UNDEF
+            return self._fail_protocol(
+                peer_state, str(exc), proto.ERROR_UNDEF, error_packet=False
+            )
+
+    def _process_packet(self, peer_state, request):
+        n = len(request)
+        if n < proto.TFTP_OPCODE_LEN:
             return None
+
+        opcode = struct.unpack_from("!H", request, 0)[0]
+        if not opcode:
+            return self._fail_protocol(
+                peer_state, "Invalid TFTP packet.", proto.ERROR_ILLEGAL_OP
+            )
+
+        if opcode == proto.OP_DATA:
+            return self._process_data_packet(peer_state, request, n)
+        if opcode == proto.OP_ACK:
+            return self._process_ack_packet(peer_state, request, n)
+        return self._process_other_packet(peer_state, opcode, request)
 
     def serve_forever(self):
         """
         Serve the client prompt until the user exits the program.
         """
+        commands = {
+            "?": lambda _args: self.usage(),
+            "help": lambda _args: self.usage(),
+            "g": self.get,
+            "get": self.get,
+            "p": self.put,
+            "put": self.put,
+            "m": self.mode,
+            "mode": self.mode,
+            "b": self.blksize,
+            "blksize": self.blksize,
+            "w": self.windowsize,
+            "windowsize": self.windowsize,
+        }
         self.connect()
         try:
             while True:
@@ -713,26 +769,16 @@ class TFTPClient:
                     print()
                     break
 
-                if not command:
-                    continue
-
                 cmd_parts = command.split()
-                if cmd_parts[0] in ("?", "help"):
-                    self.usage()
-                elif cmd_parts[0] in ("g", "get"):
-                    self.get(cmd_parts[1:])
-                elif cmd_parts[0] in ("p", "put"):
-                    self.put(cmd_parts[1:])
-                elif cmd_parts[0] in ("q", "quit"):
+                if not cmd_parts:
+                    continue
+                if cmd_parts[0] in ("q", "quit"):
                     break
-                elif cmd_parts[0] in ("m", "mode"):
-                    self.mode(cmd_parts[1:])
-                elif cmd_parts[0] in ("b", "blksize"):
-                    self.blksize(cmd_parts[1:])
-                elif cmd_parts[0] in ("w", "windowsize"):
-                    self.windowsize(cmd_parts[1:])
-                else:
+                action = commands.get(cmd_parts[0])
+                if action is None:
                     print("Unrecognized command. Try help.")
+                else:
+                    action(cmd_parts[1:])
         finally:
             self.finish()
 
@@ -759,55 +805,70 @@ class TFTPClient:
         peer_state.error = proto.ERROR_OPTION_NEGOCIATION
         return proto.TFTPHelper.createERROR(proto.ERROR_OPTION_NEGOCIATION)
 
-    def serveOACK(self, op, request):
-        """Serves OACK packets."""
-        try:
-            opts = proto.TFTPHelper.parseOACK(request)
-        except SyntaxError:
-            return None
-
-        peer_state = self.PTFTP_STATE
-        if not peer_state:
-            return proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID)
-
+    def _handle_duplicate_oack(self, peer_state):
         # Ignore or safely re-ack duplicate/late OACK packets without resetting
         # transfer state or bumping progress_seq.
         if peer_state.op == proto.OP_RRQ:
             if peer_state._last_received is not None:
-                return None
+                return True, None
             if peer_state._oack_received:
-                return peer_state._initial_response or proto.TFTPHelper.createACK(0)
+                return (
+                    True,
+                    peer_state._initial_response or proto.TFTPHelper.createACK(0),
+                )
         elif peer_state.op == proto.OP_WRQ and (
             peer_state._oack_received
             or peer_state._sent
             or peer_state._final_block is not None
             or peer_state.total_packets > 0
         ):
-            return None
+            return True, None
+        return False, None
 
+    def _validate_oack_timeout(self, peer_state, parsed):
+        if proto.TFTP_OPTION_TIMEOUT not in parsed:
+            return None
+        try:
+            requested_timeout = int(self._requested_opts[proto.TFTP_OPTION_TIMEOUT])
+        except (KeyError, TypeError, ValueError):
+            requested_timeout = None
+        if not (
+            requested_timeout is not None
+            and proto.TFTP_TIMEOUT_MIN <= requested_timeout <= proto.TFTP_TIMEOUT_MAX
+        ):
+            return self._reject_oack(peer_state, "Invalid timeout option negotiation.")
+        # Never let the server inflate the timeout/dally beyond what the
+        # client requested.
+        parsed[proto.TFTP_OPTION_TIMEOUT] = min(
+            parsed[proto.TFTP_OPTION_TIMEOUT], requested_timeout
+        )
+        return None
+
+    def _validate_oack_options(self, peer_state, opts):
         if any(
             opt not in proto.TFTP_OPTIONS or opt not in self._requested_opts
             for opt in opts
         ):
-            return self._reject_oack(
+            return None, self._reject_oack(
                 peer_state, "Unsupported or unrequested option in OACK."
             )
 
         parsed = proto.TFTPHelper.parse_options(opts)
         if parsed is None:
-            return self._reject_oack(peer_state, "Transfer options parsing failed.")
+            return None, self._reject_oack(
+                peer_state, "Transfer options parsing failed."
+            )
 
         if proto.TFTP_OPTION_BLKSIZE in opts:
             try:
                 requested_blksize = int(self._requested_opts[proto.TFTP_OPTION_BLKSIZE])
             except (KeyError, TypeError, ValueError):
-                return self._reject_oack(
+                return None, self._reject_oack(
                     peer_state, "Invalid blksize option negotiation."
                 )
             if parsed[proto.TFTP_OPTION_BLKSIZE] > requested_blksize:
-                return self._reject_oack(
-                    peer_state,
-                    "Negotiated blksize exceeds requested value.",
+                return None, self._reject_oack(
+                    peer_state, "Negotiated blksize exceeds requested value."
                 )
 
         if proto.TFTP_OPTION_WINDOWSIZE in opts:
@@ -816,43 +877,25 @@ class TFTPClient:
                     self._requested_opts[proto.TFTP_OPTION_WINDOWSIZE]
                 )
             except (KeyError, TypeError, ValueError):
-                return self._reject_oack(
+                return None, self._reject_oack(
                     peer_state, "Invalid windowsize option negotiation."
                 )
             if (
                 parsed[proto.TFTP_OPTION_WINDOWSIZE] > requested_windowsize
                 or parsed[proto.TFTP_OPTION_WINDOWSIZE] > proto.TFTP_WINDOWSIZE_CAP
             ):
-                return self._reject_oack(
+                return None, self._reject_oack(
                     peer_state,
                     "Negotiated windowsize exceeds requested or maximum cap.",
                 )
 
-        if proto.TFTP_OPTION_TIMEOUT in parsed:
-            try:
-                requested_timeout = int(self._requested_opts[proto.TFTP_OPTION_TIMEOUT])
-            except (KeyError, TypeError, ValueError):
-                requested_timeout = None
-            if not (
-                requested_timeout is not None
-                and proto.TFTP_TIMEOUT_MIN
-                <= requested_timeout
-                <= proto.TFTP_TIMEOUT_MAX
-            ):
-                return self._reject_oack(
-                    peer_state, "Invalid timeout option negotiation."
-                )
-            # Never let the server inflate the timeout/dally beyond what the
-            # client requested.
-            parsed[proto.TFTP_OPTION_TIMEOUT] = min(
-                parsed[proto.TFTP_OPTION_TIMEOUT], requested_timeout
-            )
+        timeout_err = self._validate_oack_timeout(peer_state, parsed)
+        if timeout_err is not None:
+            return None, timeout_err
 
-        peer_state.set_opts(parsed)
-        peer_state._oack_received = True
-        peer_state.progress_seq += 1
-        self.negotiated_opts = dict(parsed)
+        return parsed, None
 
+    def _apply_oack_response(self, peer_state):
         if peer_state.op == proto.OP_RRQ:
             peer_state.state = state.STATE_RECV
             peer_state.packetnum = 1
@@ -872,6 +915,31 @@ class TFTPClient:
             return packets
 
         return None
+
+    def serveOACK(self, op, request):
+        """Serves OACK packets."""
+        try:
+            opts = proto.TFTPHelper.parseOACK(request)
+        except SyntaxError:
+            return None
+
+        peer_state = self.PTFTP_STATE
+        if not peer_state:
+            return proto.TFTPHelper.createERROR(proto.ERROR_UNKNOWN_ID)
+
+        handled, dup_response = self._handle_duplicate_oack(peer_state)
+        if handled:
+            return dup_response
+
+        parsed, error_pkt = self._validate_oack_options(peer_state, opts)
+        if error_pkt is not None:
+            return error_pkt
+
+        peer_state.set_opts(parsed)
+        peer_state._oack_received = True
+        peer_state.progress_seq += 1
+        self.negotiated_opts = dict(parsed)
+        return self._apply_oack_response(peer_state)
 
     def serveACK(self, op, request):
         """Serves ACK packets."""
@@ -1008,7 +1076,7 @@ class TFTPClient:
                 remote,
                 extra=peer_state.extra(notify.TRANSFER_COMPLETED),
             )
-        result = TransferResult(
+        return TransferResult(
             success=success,
             filename=remote,
             bytes_transferred=peer_state.filesize,
@@ -1020,7 +1088,43 @@ class TFTPClient:
             peer=self.peer,
             direction="get",
         )
-        return result
+
+    @staticmethod
+    def _commit_downloaded_temp(tmp_name, local_path, overwrite):
+        if overwrite:
+            os.replace(tmp_name, local_path)
+            return
+        try:
+            os.link(tmp_name, local_path)
+        except (AttributeError, NotImplementedError):
+            if os.path.lexists(local_path):
+                raise FileExistsError(
+                    errno.EEXIST,
+                    f"local file {local_path} already exists",
+                    local_path,
+                ) from None
+            os.replace(tmp_name, local_path)
+            return
+        except OSError as exc:
+            unsupported_link_errnos = (
+                errno.EPERM,
+                errno.EACCES,
+                errno.ENOSYS,
+                getattr(errno, "EOPNOTSUPP", None),
+                getattr(errno, "ENOTSUP", None),
+            )
+            if exc.errno not in unsupported_link_errnos:
+                raise
+            if os.path.lexists(local_path):
+                raise FileExistsError(
+                    errno.EEXIST,
+                    f"local file {local_path} already exists",
+                    local_path,
+                ) from exc
+            os.replace(tmp_name, local_path)
+            return
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
 
     def get_file(self, remote_filename, local_path=None, overwrite=False, fileobj=None):
         """Download a remote file into a local path or file-like object.
@@ -1036,8 +1140,7 @@ class TFTPClient:
             local_path = None
 
         if fileobj is not None:
-            result = self._download_to_file(remote, fileobj)
-            return result
+            return self._download_to_file(remote, fileobj)
 
         if local_path is None:
             local_path = (
@@ -1082,60 +1185,20 @@ class TFTPClient:
         try:
             result = self._download_to_file(remote, tmp)
         finally:
-            try:
+            with contextlib.suppress(OSError):
                 tmp.close()
-            except OSError:
-                pass
 
         if not result.success:
-            try:
+            with contextlib.suppress(OSError):
                 os.remove(tmp_name)
-            except OSError:
-                pass
             result.filename = remote
             return result
 
         try:
-            if overwrite:
-                os.replace(tmp_name, local_path)
-            else:
-                try:
-                    os.link(tmp_name, local_path)
-                except (AttributeError, NotImplementedError):
-                    if os.path.lexists(local_path):
-                        raise FileExistsError(
-                            errno.EEXIST,
-                            f"local file {local_path} already exists",
-                            local_path,
-                        ) from None
-                    os.replace(tmp_name, local_path)
-                except OSError as exc:
-                    if exc.errno in (
-                        errno.EPERM,
-                        errno.EACCES,
-                        errno.ENOSYS,
-                        getattr(errno, "EOPNOTSUPP", None),
-                        getattr(errno, "ENOTSUP", None),
-                    ):
-                        if os.path.lexists(local_path):
-                            raise FileExistsError(
-                                errno.EEXIST,
-                                f"local file {local_path} already exists",
-                                local_path,
-                            ) from exc
-                        os.replace(tmp_name, local_path)
-                    else:
-                        raise
-                else:
-                    try:
-                        os.unlink(tmp_name)
-                    except OSError:
-                        pass
+            self._commit_downloaded_temp(tmp_name, local_path, overwrite)
         except OSError as exc:
-            try:
+            with contextlib.suppress(OSError):
                 os.remove(tmp_name)
-            except OSError:
-                pass
             return TransferResult(
                 success=False,
                 filename=remote,
@@ -1223,71 +1286,84 @@ class TFTPClient:
                 data = data.encode("utf-8")
             return io.BytesIO(data), len(data)
 
-    def put_file(self, local_path=None, remote_filename=None, fileobj=None):
-        """Upload a local file path or file-like object.
+    def _open_upload_source(self, local_path, fileobj):
+        if fileobj is not None:
+            wrapped, size = self._fileobj_size_and_position(fileobj)
+            if wrapped is not None:
+                return wrapped, wrapped, size, None
+            return fileobj, None, size, None
 
-        Caller-provided file objects are not closed.  Returns a
-        TransferResult.
-        """
-        owned = None
-        if fileobj is None and local_path is not None and hasattr(local_path, "read"):
-            fileobj = local_path
-            local_path = None
-        if fileobj is None:
-            if local_path is None:
-                return TransferResult(
+        if local_path is None:
+            return (
+                None,
+                None,
+                0,
+                TransferResult(
                     success=False,
                     error="local file required",
                     peer=self.peer,
                     direction="put",
-                )
-            try:
-                fileobj = open(local_path, "rb")  # noqa: SIM115 - closed in finally
-            except OSError as exc:
-                return TransferResult(
+                ),
+            )
+        try:
+            opened = open(local_path, "rb")  # noqa: SIM115 - closed in caller finally
+        except OSError as exc:
+            return (
+                None,
+                None,
+                0,
+                TransferResult(
                     success=False,
                     filename=str(local_path),
                     error=os.strerror(exc.errno) if exc.errno else str(exc),
                     os_errno=exc.errno,
                     peer=self.peer,
                     direction="put",
-                )
-            owned = fileobj
-            try:
-                size = os.fstat(fileobj.fileno()).st_size
-            except OSError:
-                wrapped, size = self._fileobj_size_and_position(fileobj)
-                if wrapped is not None:
-                    fileobj.close()
-                    fileobj = wrapped
-                    owned = fileobj
-        else:
-            wrapped, size = self._fileobj_size_and_position(fileobj)
-            if wrapped is not None:
-                fileobj = wrapped
-                owned = wrapped
-
-        if remote_filename is None:
-            if local_path is not None:
-                remote = os.path.basename(str(local_path))
-            else:
-                name = getattr(fileobj, "name", None)
-                if isinstance(name, str):
-                    remote = os.path.basename(name)
-                else:
-                    remote = "upload"
-        else:
-            remote = str(remote_filename)
+                ),
+            )
 
         try:
-            result = self._upload_from_file(remote, fileobj, size)
+            size = os.fstat(opened.fileno()).st_size
+            return opened, opened, size, None
+        except OSError:
+            wrapped, size = self._fileobj_size_and_position(opened)
+            if wrapped is not None:
+                opened.close()
+                return wrapped, wrapped, size, None
+            return opened, opened, size, None
+
+    @staticmethod
+    def _resolve_remote_name(remote_filename, local_path, fileobj):
+        if remote_filename is not None:
+            return str(remote_filename)
+        if local_path is not None:
+            return os.path.basename(str(local_path))
+        name = getattr(fileobj, "name", None)
+        return os.path.basename(name) if isinstance(name, str) else "upload"
+
+    def put_file(self, local_path=None, remote_filename=None, fileobj=None):
+        """Upload a local file path or file-like object.
+
+        Caller-provided file objects are not closed.  Returns a
+        TransferResult.
+        """
+        if fileobj is None and local_path is not None and hasattr(local_path, "read"):
+            fileobj = local_path
+            local_path = None
+
+        fileobj, owned, size, error_result = self._open_upload_source(
+            local_path, fileobj
+        )
+        if error_result is not None:
+            return error_result
+
+        remote = self._resolve_remote_name(remote_filename, local_path, fileobj)
+        try:
+            return self._upload_from_file(remote, fileobj, size)
         finally:
             if owned is not None:
-                try:
+                with contextlib.suppress(OSError):
                     owned.close()
-                except OSError:
-                    pass
-        return result
 
     def get_to_memory(self, remote_filename, raise_on_error=False):
         """Download a remote file and return its content as bytes.
@@ -1597,13 +1673,7 @@ def build_arg_parser():
     return parser
 
 
-def main(argv=None):
-    parser = build_arg_parser()
-    try:
-        options = parser.parse_args(argv)
-    except SystemExit as exc:
-        return int(exc.code or 0)
-
+def _build_cli_opts(options):
     exts = {}
     if options.blksize is not None:
         if not proto.TFTP_BLKSIZE_MIN <= options.blksize <= proto.TFTP_BLKSIZE_MAX:
@@ -1611,7 +1681,7 @@ def main(argv=None):
                 f"Block size must be between {proto.TFTP_BLKSIZE_MIN} and "
                 f"{proto.TFTP_BLKSIZE_MAX}"
             )
-            return 2
+            return None
         exts[proto.TFTP_OPTION_BLKSIZE] = options.blksize
     if options.windowsize is not None:
         if (
@@ -1623,12 +1693,12 @@ def main(argv=None):
                 f"Window size must be between {proto.TFTP_WINDOWSIZE_MIN} and "
                 f"{proto.TFTP_WINDOWSIZE_CAP}"
             )
-            return 2
+            return None
         exts[proto.TFTP_OPTION_WINDOWSIZE] = options.windowsize
     if options.timeout is not None:
         if not (math.isfinite(options.timeout) and options.timeout > 0):
             print("Timeout must be greater than 0")
-            return 2
+            return None
         if (
             not options.rfc1350
             and options.timeout.is_integer()
@@ -1639,6 +1709,19 @@ def main(argv=None):
         math.isfinite(options.dally_timeout) and options.dally_timeout >= 0
     ):
         print("Dally timeout must be 0 or greater")
+        return None
+    return exts
+
+
+def main(argv=None):
+    parser = build_arg_parser()
+    try:
+        options = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+
+    exts = _build_cli_opts(options)
+    if exts is None:
         return 2
 
     client_obj = TFTPClient(

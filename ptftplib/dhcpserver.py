@@ -202,6 +202,21 @@ def _unpack_uuid(uuid):
     )
 
 
+def _split_scope_bounds(scope):
+    if isinstance(scope, (str, bytes)):
+        if isinstance(scope, bytes):
+            scope = scope.decode("ascii", "replace")
+        parts = scope.split("-")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid scope {scope!r}: expected START-END")
+        return parts[0].strip(), parts[1].strip()
+    try:
+        start_value, end_value = scope
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid scope {scope!r}: expected START-END")
+    return start_value, end_value
+
+
 def parse_scope(scope, server_ip, netmask):
     """Validate and parse a DHCP scope.
 
@@ -212,18 +227,7 @@ def parse_scope(scope, server_ip, netmask):
     if scope is None:
         return None
 
-    if isinstance(scope, (str, bytes)):
-        if isinstance(scope, bytes):
-            scope = scope.decode("ascii", "replace")
-        parts = scope.split("-")
-        if len(parts) != 2:
-            raise ValueError(f"Invalid scope {scope!r}: expected START-END")
-        start_value, end_value = parts[0].strip(), parts[1].strip()
-    else:
-        try:
-            start_value, end_value = scope
-        except (TypeError, ValueError):
-            raise ValueError(f"Invalid scope {scope!r}: expected START-END")
+    start_value, end_value = _split_scope_bounds(scope)
 
     try:
         start = ipaddress.IPv4Address(start_value)
@@ -278,6 +282,25 @@ class DhcpPacket:
         if self.op is None:
             raise UninterestingDhcpPacket()
 
+    def _parse_dhcp_op(self, value):
+        if len(value) != 1:
+            raise NotDhcpPacketError(
+                "Invalid DHCP message type option (expected 1 byte)"
+            )
+        self.op = value[0]
+        # We only care about interesting "incoming" DHCP ops.
+        if self.op not in (DHCP_OP_DHCPDISCOVER, DHCP_OP_DHCPREQUEST):
+            raise UninterestingDhcpPacket()
+
+    def _parse_client_uuid(self, option, value):
+        if len(value) == DHCP_CLIENT_UUID_LENGTH + 1:
+            # First byte is the hardware type (typically 0).
+            self.uuid = _unpack_uuid(value[1:])
+        elif len(value) == DHCP_CLIENT_UUID_LENGTH:
+            self.uuid = _unpack_uuid(value)
+        else:
+            self.unknown_options.append((option, value))
+
     def _parse_dhcp_options(self, options):
         self.unknown_options = []
         self.is_pxe_request = False
@@ -286,24 +309,11 @@ class DhcpPacket:
 
         for option, value in _dhcp_options(options):
             if option == DHCP_OPTION_OP:
-                if len(value) != 1:
-                    raise NotDhcpPacketError(
-                        "Invalid DHCP message type option (expected 1 byte)"
-                    )
-                self.op = value[0]
-                # We only care about interesting "incoming" DHCP ops.
-                if self.op not in (DHCP_OP_DHCPDISCOVER, DHCP_OP_DHCPREQUEST):
-                    raise UninterestingDhcpPacket()
+                self._parse_dhcp_op(value)
             elif option == DHCP_OPTION_SERVER_ID and len(value) == 4:
                 self.server_id = _unpack_ip(value)
             elif option in (DHCP_OPTION_CLIENT_UUID, DHCP_OPTION_CLIENT_UUID2):
-                if len(value) == DHCP_CLIENT_UUID_LENGTH + 1:
-                    # First byte is the hardware type (typically 0).
-                    self.uuid = _unpack_uuid(value[1:])
-                elif len(value) == DHCP_CLIENT_UUID_LENGTH:
-                    self.uuid = _unpack_uuid(value)
-                else:
-                    self.unknown_options.append((option, value))
+                self._parse_client_uuid(option, value)
             elif option == DHCP_OPTION_VENDOR_CLASS_ID and value.startswith(
                 b"PXEClient"
             ):
@@ -745,13 +755,7 @@ def build_arg_parser():
     return parser
 
 
-def main(argv=None):
-    parser = build_arg_parser()
-    try:
-        options = parser.parse_args(argv)
-    except SystemExit as exc:
-        return exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
-
+def _validate_cli_options(options, parser):
     if options.iface is None or options.bootfile is None:
         parser.print_help(sys.stderr)
         return 1
@@ -772,14 +776,18 @@ def main(argv=None):
     except ValueError as e:
         sys.stderr.write(f"Configuration error: {e}\n")
         return 1
+    return None
 
-    handler = notify.StreamEngine.install(
-        l,
-        stream=sys.stdout,
-        loglevel=options.loglevel,
-        fmt="%(levelname)s(%(name)s): %(message)s",
-    )
 
+def _close_server(server):
+    if server is None:
+        return
+    close = getattr(server, "close", None)
+    if callable(close):
+        close()
+
+
+def _run_server(options):
     server = None
     try:
         server = DHCPServer(
@@ -806,14 +814,32 @@ def main(argv=None):
         sys.stderr.write(f"Socket error ({code}): {e}!\n")
         return 1
     finally:
-        if server is not None:
-            close = getattr(server, "close", None)
-            if callable(close):
-                close()
+        _close_server(server)
+    return 0
+
+
+def main(argv=None):
+    parser = build_arg_parser()
+    try:
+        options = parser.parse_args(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+
+    error_rc = _validate_cli_options(options, parser)
+    if error_rc is not None:
+        return error_rc
+
+    handler = notify.StreamEngine.install(
+        l,
+        stream=sys.stdout,
+        loglevel=options.loglevel,
+        fmt="%(levelname)s(%(name)s): %(message)s",
+    )
+    try:
+        return _run_server(options)
+    finally:
         if handler is not None:
             l.removeHandler(handler)
-
-    return 0
 
 
 if __name__ == "__main__":

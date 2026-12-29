@@ -378,34 +378,23 @@ def build_arg_parser():
     return parser
 
 
-def main(argv=None):
-    parser = build_arg_parser()
-    try:
-        options = parser.parse_args(argv)
-    except SystemExit as exc:
-        return exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+def _validate_cli_options(options):
+    if options.tftp_server is not None:
+        validate_ipv4(options.tftp_server, "TFTP server")
+    if options.router is not None:
+        validate_ipv4(options.router, "router/gateway")
+    validate_bootfile(options.bootfile)
 
-    if options.iface is None or options.bootfile is None:
-        parser.print_help(sys.stderr)
-        return 1
 
-    try:
-        if options.tftp_server is not None:
-            validate_ipv4(options.tftp_server, "TFTP server")
-        if options.router is not None:
-            validate_ipv4(options.router, "router/gateway")
-        validate_bootfile(options.bootfile)
-    except ValueError as e:
-        sys.stderr.write(f"Configuration error: {e}\n")
-        return 1
+def _close_server(server):
+    if server is None:
+        return
+    close = getattr(server, "close", None)
+    if callable(close):
+        close()
 
-    handler = notify.StreamEngine.install(
-        l,
-        stream=sys.stdout,
-        loglevel=options.loglevel,
-        fmt="%(levelname)s(%(name)s): %(message)s",
-    )
 
+def _run_server(options):
     server = None
     try:
         server = BOOTPServer(
@@ -428,14 +417,38 @@ def main(argv=None):
         sys.stderr.write(f"Socket error ({code}): {e}!\n")
         return 1
     finally:
-        if server is not None:
-            close = getattr(server, "close", None)
-            if callable(close):
-                close()
+        _close_server(server)
+    return 0
+
+
+def main(argv=None):
+    parser = build_arg_parser()
+    try:
+        options = parser.parse_args(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+
+    if options.iface is None or options.bootfile is None:
+        parser.print_help(sys.stderr)
+        return 1
+
+    try:
+        _validate_cli_options(options)
+    except ValueError as e:
+        sys.stderr.write(f"Configuration error: {e}\n")
+        return 1
+
+    handler = notify.StreamEngine.install(
+        l,
+        stream=sys.stdout,
+        loglevel=options.loglevel,
+        fmt="%(levelname)s(%(name)s): %(message)s",
+    )
+    try:
+        return _run_server(options)
+    finally:
         if handler is not None:
             l.removeHandler(handler)
-
-    return 0
 
 
 if __name__ == "__main__":

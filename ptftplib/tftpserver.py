@@ -33,6 +33,7 @@ wraparound is always performed as required by RFC1350.
 
 import argparse
 import collections
+import contextlib
 import errno
 import io
 import logging
@@ -147,6 +148,37 @@ def _parse_ifconfig_output(output):
     return None
 
 
+def _query_linux_iface_ip(iface):
+    if not sys.platform.startswith("linux") or fcntl is None:
+        return None
+    iface_encoded = iface.encode("utf-8")
+    if len(iface_encoded) > 15:
+        return None
+    # Constants from https://github.com/torvalds/linux/blob/v6.8/include/uapi/linux/sockios.h#L62
+    SIOCGIFADDR = 0x8915
+    SIOCGIFNETMASK = 0x891B
+    iface_b = struct.pack("256s", iface_encoded)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            ip = socket.inet_ntoa(fcntl.ioctl(sock, SIOCGIFADDR, iface_b)[20:24])
+            nm = socket.inet_ntoa(fcntl.ioctl(sock, SIOCGIFNETMASK, iface_b)[20:24])
+            return ip, nm
+        except OSError:
+            return None
+
+
+def _query_ifconfig_ip(iface):
+    if sys.platform == "win32" or iface.startswith("-"):
+        return None
+    try:
+        output = subprocess.check_output(
+            ["ifconfig", iface], stderr=subprocess.DEVNULL, text=True, timeout=2
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return _parse_ifconfig_output(output)
+
+
 def get_ip_config_for_iface(iface):
     """Retrieve and return the IP address/netmask of the given interface.
 
@@ -166,33 +198,10 @@ def get_ip_config_for_iface(iface):
     if _is_ipv4_address(iface):
         return iface, None
 
-    if sys.platform.startswith("linux") and fcntl is not None:
-        iface_encoded = iface.encode("utf-8")
-        if len(iface_encoded) <= 15:
-            # Constants from https://github.com/torvalds/linux/blob/v6.8/include/uapi/linux/sockios.h#L62
-            SIOCGIFADDR = 0x8915
-            SIOCGIFNETMASK = 0x891B
-            iface_b = struct.pack("256s", iface_encoded)
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                ip = socket.inet_ntoa(fcntl.ioctl(sock, SIOCGIFADDR, iface_b)[20:24])
-                nm = socket.inet_ntoa(fcntl.ioctl(sock, SIOCGIFNETMASK, iface_b)[20:24])
-                return ip, nm
-            except OSError:
-                pass
-            finally:
-                sock.close()
-
-    if sys.platform != "win32" and not iface.startswith("-"):
-        try:
-            output = subprocess.check_output(
-                ["ifconfig", iface], stderr=subprocess.DEVNULL, text=True, timeout=2
-            )
-            parsed = _parse_ifconfig_output(output)
-            if parsed is not None:
-                return parsed
-        except (OSError, subprocess.SubprocessError):
-            pass
+    for resolver in (_query_linux_iface_ip, _query_ifconfig_ip):
+        resolved = resolver(iface)
+        if resolved is not None:
+            return resolved
 
     try:
         infos = socket.getaddrinfo(iface, None, socket.AF_INET, socket.SOCK_DGRAM)
@@ -270,53 +279,37 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
             request = bytes(request or b"")
         self._dispatch(request)
 
-    def _dispatch(self, request):
-        n = len(request)
-        if n < proto.TFTP_OPCODE_LEN:
-            l.error("Can't find packet opcode, packet ignored")
-            return
+    def _invoke_handler(self, fn, *args):
+        try:
+            return fn(*args)
+        except Exception:  # noqa: BLE001 - handler must not crash the server
+            l.exception("Error while handling packet from %s", self.client_address)
+            return proto.TFTPHelper.createERROR(proto.ERROR_UNDEF, "Server error.")
 
-        opcode = struct.unpack_from("!H", request, 0)[0]
-        if not opcode:
-            l.error("Can't find packet opcode, packet ignored")
+    def _dispatch_ack(self, request, n):
+        if n != 4:
             return
+        num = struct.unpack_from("!H", request, 2)[0]
+        proto._log_ack("<", num)
+        response = self._invoke_handler(self._handle_ack, num)
+        if response:
+            self.send_response(response)
 
-        if opcode == proto.OP_ACK:
-            if n != 4:
-                return
-            num = struct.unpack_from("!H", request, 2)[0]
-            proto._log_ack("<", num)
-            try:
-                response = self._handle_ack(num)
-            except Exception:  # noqa: BLE001 - handler must not crash the server
-                l.exception("Error while handling packet from %s", self.client_address)
-                response = proto.TFTPHelper.createERROR(
-                    proto.ERROR_UNDEF, "Server error."
-                )
-            if response:
-                self.send_response(response)
+    def _dispatch_data(self, request, n):
+        if n < 4:
             return
+        num = struct.unpack_from("!H", request, 2)[0]
+        payload = request[4:]
+        proto._log_data("<", num, len(payload))
+        try:
+            response = self._invoke_handler(self._handle_data, num, payload)
+        finally:
+            if isinstance(payload, memoryview):
+                payload.release()
+        if response:
+            self.send_response(response)
 
-        if opcode == proto.OP_DATA:
-            if n < 4:
-                return
-            num = struct.unpack_from("!H", request, 2)[0]
-            payload = request[4:]
-            proto._log_data("<", num, len(payload))
-            try:
-                response = self._handle_data(num, payload)
-            except Exception:  # noqa: BLE001 - handler must not crash the server
-                l.exception("Error while handling packet from %s", self.client_address)
-                response = proto.TFTPHelper.createERROR(
-                    proto.ERROR_UNDEF, "Server error."
-                )
-            finally:
-                if isinstance(payload, memoryview):
-                    payload.release()
-            if response:
-                self.send_response(response)
-            return
-
+    def _dispatch_other(self, opcode, request):
         if opcode not in proto.TFTP_OPS:
             l.error("Unknown operation %d", opcode)
             self.send_response(proto.TFTPHelper.createERROR(proto.ERROR_ILLEGAL_OP))
@@ -337,14 +330,30 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
                 body = body_mv.tobytes()
         else:
             body = request[2:]
-        try:
-            response = method(opcode, body)
-        except Exception:  # noqa: BLE001 - handler must not crash the server
-            l.exception("Error while handling packet from %s", self.client_address)
-            response = proto.TFTPHelper.createERROR(proto.ERROR_UNDEF, "Server error.")
-
+        response = self._invoke_handler(method, opcode, body)
         if response:
             self.send_response(response)
+
+    def _dispatch(self, request):
+        n = len(request)
+        if n < proto.TFTP_OPCODE_LEN:
+            l.error("Can't find packet opcode, packet ignored")
+            return
+
+        opcode = struct.unpack_from("!H", request, 0)[0]
+        if not opcode:
+            l.error("Can't find packet opcode, packet ignored")
+            return
+
+        if opcode == proto.OP_ACK:
+            self._dispatch_ack(request, n)
+            return
+
+        if opcode == proto.OP_DATA:
+            self._dispatch_data(request, n)
+            return
+
+        self._dispatch_other(opcode, request)
 
     @staticmethod
     def _normalize_packets(response):
@@ -396,11 +405,10 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         packets = self._normalize_packets(response)
         if not packets:
             return
-        for message in packets:
-            self._send_packet(message)
         if peer_state is not None and touch:
             peer_state.mark_sent()
-        return
+        for message in packets:
+            self._send_packet(message)
 
     def _remove_state(self, peer_state, purge=False):
         if purge:
@@ -568,6 +576,42 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
             raise
         return fileobj, st.st_size
 
+    @staticmethod
+    def _close_quietly(source):
+        close = getattr(source, "close", None)
+        if callable(close):
+            with contextlib.suppress(OSError):
+                close()
+
+    @staticmethod
+    def _stream_remaining_size(source):
+        try:
+            pos = source.tell()
+            source.seek(0, os.SEEK_END)
+            end = source.tell()
+            source.seek(pos)
+            return end - pos
+        except (OSError, AttributeError, io.UnsupportedOperation):
+            return None
+
+    def _normalize_dynamic_stream(self, source, size):
+        try:
+            if size is not None:
+                return source, int(size), True
+            remaining = self._stream_remaining_size(source)
+            if remaining is not None:
+                return source, int(remaining), True
+            try:
+                data = source.read()
+            finally:
+                self._close_quietly(source)
+            if isinstance(data, str):
+                data = data.encode("utf-8")
+            return io.BytesIO(data), len(data), True
+        except BaseException:
+            self._close_quietly(source)
+            raise
+
     def _load_dynamic(self, filename):
         """Call the configured dynamic file handler and normalize its
         result to (fileobj, size, owns_file).
@@ -590,45 +634,39 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
 
         if isinstance(source, (bytes, bytearray, memoryview)):
             data = bytes(source)
-            if size is None:
-                size = len(data)
-            return io.BytesIO(data), int(size), True
+            return io.BytesIO(data), int(len(data) if size is None else size), True
 
         if hasattr(source, "read"):
-            try:
-                if size is None:
-                    try:
-                        pos = source.tell()
-                        source.seek(0, os.SEEK_END)
-                        end = source.tell()
-                        source.seek(pos)
-                        size = end - pos
-                    except (OSError, AttributeError, io.UnsupportedOperation):
-                        try:
-                            data = source.read()
-                        finally:
-                            close = getattr(source, "close", None)
-                            if callable(close):
-                                try:
-                                    close()
-                                except OSError:
-                                    pass
-                        if isinstance(data, str):
-                            data = data.encode("utf-8")
-                        return io.BytesIO(data), len(data), True
-                else:
-                    size = int(size)
-                return source, int(size), True
-            except BaseException:
-                close = getattr(source, "close", None)
-                if callable(close):
-                    try:
-                        close()
-                    except OSError:
-                        pass
-                raise
+            return self._normalize_dynamic_stream(source, size)
 
         raise TypeError("dynamic_file_handler returned unsupported object")
+
+    @staticmethod
+    def _clamp_negotiated_options(parsed):
+        max_udp = get_max_udp_datagram_size()
+        max_blksize = max(
+            proto.TFTP_BLKSIZE_MIN, min(proto.TFTP_BLKSIZE_MAX, max_udp - 4)
+        )
+        if parsed[proto.TFTP_OPTION_BLKSIZE] > max_blksize:
+            l.info(
+                "Restricting block size from %d to %d to fit UDP datagram.",
+                parsed[proto.TFTP_OPTION_BLKSIZE],
+                max_blksize,
+            )
+            parsed[proto.TFTP_OPTION_BLKSIZE] = max_blksize
+
+        blksize = parsed[proto.TFTP_OPTION_BLKSIZE]
+        max_windowsize = min(
+            proto.TFTP_WINDOWSIZE_CAP,
+            max(1, proto.TFTP_WINDOW_BYTES_CAP // blksize),
+        )
+        if parsed[proto.TFTP_OPTION_WINDOWSIZE] > max_windowsize:
+            l.info(
+                "Restricting window size from %d to %d to bound memory use.",
+                parsed[proto.TFTP_OPTION_WINDOWSIZE],
+                max_windowsize,
+            )
+            parsed[proto.TFTP_OPTION_WINDOWSIZE] = max_windowsize
 
     def _prepare_options(self, peer_state, requested, op):
         """Validate and apply negotiated options.
@@ -656,37 +694,12 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         if op == proto.OP_RRQ and peer_state.mode == "netascii":
             parsed.pop(proto.TFTP_OPTION_TSIZE, None)
 
-        max_udp = get_max_udp_datagram_size()
-        max_blksize = max(
-            proto.TFTP_BLKSIZE_MIN, min(proto.TFTP_BLKSIZE_MAX, max_udp - 4)
-        )
-        if parsed[proto.TFTP_OPTION_BLKSIZE] > max_blksize:
-            l.info(
-                "Restricting block size from %d to %d to fit UDP datagram.",
-                parsed[proto.TFTP_OPTION_BLKSIZE],
-                max_blksize,
-            )
-            parsed[proto.TFTP_OPTION_BLKSIZE] = max_blksize
-
-        blksize = parsed[proto.TFTP_OPTION_BLKSIZE]
-        max_windowsize = min(
-            proto.TFTP_WINDOWSIZE_CAP,
-            max(1, proto.TFTP_WINDOW_BYTES_CAP // blksize),
-        )
-        if parsed[proto.TFTP_OPTION_WINDOWSIZE] > max_windowsize:
-            l.info(
-                "Restricting window size from %d to %d to bound memory use.",
-                parsed[proto.TFTP_OPTION_WINDOWSIZE],
-                max_windowsize,
-            )
-            parsed[proto.TFTP_OPTION_WINDOWSIZE] = max_windowsize
-
+        self._clamp_negotiated_options(parsed)
         peer_state.set_opts(parsed)
 
-        oack = {}
-        for key in requested:
-            if key in peer_state.opts:
-                oack[key] = peer_state.opts[key]
+        oack = {
+            key: peer_state.opts[key] for key in requested if key in peer_state.opts
+        }
         peer_state.oack_opts = oack or None
         return True
 
@@ -718,6 +731,70 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         self._remove_state(existing, purge=(existing.op == proto.OP_WRQ))
         return False
 
+    def _reject_rrq_open_error(self, peer_state, filename, open_error):
+        error_code = self._map_os_error(open_error)
+        if error_code == proto.ERROR_FILE_NOT_FOUND:
+            return self._reject_request(
+                peer_state,
+                error_code,
+                "Client requested non-existent file %s",
+                filename,
+            )
+        if error_code == proto.ERROR_ACCESS_VIOLATION:
+            return self._reject_request(
+                peer_state,
+                error_code,
+                "Client requested inaccessible file %s",
+                filename,
+                level=logging.ERROR,
+            )
+        return self._reject_request(
+            peer_state,
+            error_code,
+            "Unknown error while accessing file %s",
+            filename,
+            level=logging.ERROR,
+        )
+
+    def _open_rrq_source(self, peer_state, filename):
+        try:
+            fileobj, filesize = self._safe_open_rrq(peer_state.filepath)
+            return fileobj, filesize, True, None
+        except OSError as exc:
+            open_error = exc
+
+        if self.server.dynamic_file_handler is not None and isinstance(
+            open_error, FileNotFoundError
+        ):
+            try:
+                fileobj, filesize, owns_file = self._load_dynamic(filename)
+                return fileobj, filesize, owns_file, None
+            except Exception as exc:  # noqa: BLE001 - handler is user code
+                error_code = (
+                    proto.ERROR_FILE_NOT_FOUND
+                    if isinstance(exc, KeyError)
+                    else self._map_os_error(exc)
+                )
+                return (
+                    None,
+                    0,
+                    True,
+                    self._reject_request(
+                        peer_state,
+                        error_code,
+                        "Dynamic file handler failed for %s: %s",
+                        filename,
+                        exc,
+                    ),
+                )
+
+        return (
+            None,
+            0,
+            True,
+            self._reject_rrq_open_error(peer_state, filename, open_error),
+        )
+
     def serveRRQ(self, op, request):
         """
         Serves RRQ packets (GET requests).
@@ -748,58 +825,11 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
                 filename,
             )
 
-        fileobj = None
-        owns_file = True
-        filesize = 0
-        open_error = None
-        try:
-            fileobj, filesize = self._safe_open_rrq(peer_state.filepath)
-        except OSError as exc:
-            open_error = exc
-
-        if (
-            fileobj is None
-            and self.server.dynamic_file_handler is not None
-            and isinstance(open_error, FileNotFoundError)
-        ):
-            try:
-                fileobj, filesize, owns_file = self._load_dynamic(filename)
-            except Exception as exc:  # noqa: BLE001 - handler is user code
-                error_code = self._map_os_error(exc)
-                if isinstance(exc, KeyError):
-                    error_code = proto.ERROR_FILE_NOT_FOUND
-                return self._reject_request(
-                    peer_state,
-                    error_code,
-                    "Dynamic file handler failed for %s: %s",
-                    filename,
-                    exc,
-                )
-
-        if fileobj is None:
-            error_code = self._map_os_error(open_error)
-            if error_code == proto.ERROR_FILE_NOT_FOUND:
-                return self._reject_request(
-                    peer_state,
-                    error_code,
-                    "Client requested non-existent file %s",
-                    filename,
-                )
-            if error_code == proto.ERROR_ACCESS_VIOLATION:
-                return self._reject_request(
-                    peer_state,
-                    error_code,
-                    "Client requested inaccessible file %s",
-                    filename,
-                    level=logging.ERROR,
-                )
-            return self._reject_request(
-                peer_state,
-                error_code,
-                "Unknown error while accessing file %s",
-                filename,
-                level=logging.ERROR,
-            )
+        fileobj, filesize, owns_file, error_pkt = self._open_rrq_source(
+            peer_state, filename
+        )
+        if error_pkt is not None:
+            return error_pkt
 
         peer_state.file = fileobj
         peer_state.owns_file = owns_file
@@ -840,6 +870,63 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
 
         self.server.clients[self.client_address] = peer_state
         return self._respond(peer_state, packets)
+
+    @staticmethod
+    def _fdopen_or_cleanup(fd, path):
+        try:
+            return os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.remove(path)
+            raise
+
+    def _open_wrq_file(self, peer_state):
+        parent = self._safe_parent_dir(peer_state.filepath)
+        if self.server.allow_overwrite:
+            # Write to a securely created temporary file in the same
+            # directory and atomically replace the target only once the
+            # upload has completed successfully.
+            self._validate_upload_target(peer_state.filepath)
+            fd, temp_path = self._create_temp_upload(parent)
+            fileobj = self._fdopen_or_cleanup(fd, temp_path)
+            peer_state.temp_filepath = temp_path
+            return fileobj
+
+        flags = _binary_open_flags(os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        fd = os.open(peer_state.filepath, flags, 0o666)
+        return self._fdopen_or_cleanup(fd, peer_state.filepath)
+
+    def _open_wrq_target(self, peer_state, filename):
+        try:
+            return self._open_wrq_file(peer_state), None
+        except FileExistsError:
+            return (
+                None,
+                self._reject_request(
+                    peer_state,
+                    proto.ERROR_FILE_ALREADY_EXISTS,
+                    "Client attempted to overwrite file %s!",
+                    filename,
+                ),
+            )
+        except OSError as exc:
+            error_code = self._map_os_error(exc)
+            if error_code == proto.ERROR_UNDEF:
+                error_code = proto.ERROR_ACCESS_VIOLATION
+            return (
+                None,
+                self._reject_request(
+                    peer_state,
+                    error_code,
+                    "Error creating file %s for upload!",
+                    filename,
+                ),
+            )
 
     def serveWRQ(self, op, request):
         """
@@ -884,8 +971,7 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
         # Reject overwriting an existing file by default.  Never leak an
         # opened handle here, and never create the file before options are
         # validated.
-        exists = os.path.lexists(peer_state.filepath)
-        if exists and not self.server.allow_overwrite:
+        if os.path.lexists(peer_state.filepath) and not self.server.allow_overwrite:
             return self._reject_request(
                 peer_state,
                 proto.ERROR_FILE_ALREADY_EXISTS,
@@ -901,57 +987,9 @@ class TFTPServerHandler(socketserver.BaseRequestHandler):
                 filename,
             )
 
-        try:
-            parent = self._safe_parent_dir(peer_state.filepath)
-            if self.server.allow_overwrite:
-                # Write to a securely created temporary file in the same
-                # directory and atomically replace the target only once the
-                # upload has completed successfully.
-                self._validate_upload_target(peer_state.filepath)
-                fd, temp_path = self._create_temp_upload(parent)
-                try:
-                    fileobj = os.fdopen(fd, "wb")
-                except BaseException:
-                    os.close(fd)
-                    try:
-                        os.remove(temp_path)
-                    except OSError:
-                        pass
-                    raise
-                peer_state.temp_filepath = temp_path
-            else:
-                flags = _binary_open_flags(os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-                if hasattr(os, "O_NOFOLLOW"):
-                    flags |= os.O_NOFOLLOW
-                if hasattr(os, "O_CLOEXEC"):
-                    flags |= os.O_CLOEXEC
-                fd = os.open(peer_state.filepath, flags, 0o666)
-                try:
-                    fileobj = os.fdopen(fd, "wb")
-                except BaseException:
-                    os.close(fd)
-                    try:
-                        os.remove(peer_state.filepath)
-                    except OSError:
-                        pass
-                    raise
-        except FileExistsError:
-            return self._reject_request(
-                peer_state,
-                proto.ERROR_FILE_ALREADY_EXISTS,
-                "Client attempted to overwrite file %s!",
-                filename,
-            )
-        except OSError as exc:
-            error_code = self._map_os_error(exc)
-            if error_code == proto.ERROR_UNDEF:
-                error_code = proto.ERROR_ACCESS_VIOLATION
-            return self._reject_request(
-                peer_state,
-                error_code,
-                "Error creating file %s for upload!",
-                filename,
-            )
+        fileobj, error_pkt = self._open_wrq_target(peer_state, filename)
+        if error_pkt is not None:
+            return error_pkt
 
         peer_state.file = fileobj
         peer_state.owns_file = True
@@ -1235,6 +1273,15 @@ class _TFTPServerAdapter:
         return self._owner.server_close()
 
 
+def _validate_positive_timeout(value, name):
+    if value is None:
+        return None
+    numeric = float(value)
+    if not (math.isfinite(numeric) and numeric > 0):
+        raise ValueError(f"{name} must be a positive finite number")
+    return numeric
+
+
 class TFTPServer:
     def __init__(
         self,
@@ -1250,22 +1297,11 @@ class TFTPServer:
         max_retries=5,
         stale_timeout=None,
     ):
-
-        if notification_callbacks is None:
-            notification_callbacks = {}
-
-        if timeout is not None:
-            timeout = float(timeout)
-            if not (math.isfinite(timeout) and timeout > 0):
-                raise ValueError("timeout must be a positive finite number")
-        if retransmit_timeout is not None:
-            retransmit_timeout = float(retransmit_timeout)
-            if not (math.isfinite(retransmit_timeout) and retransmit_timeout > 0):
-                raise ValueError("retransmit_timeout must be a positive finite number")
-        if stale_timeout is not None:
-            stale_timeout = float(stale_timeout)
-            if not (math.isfinite(stale_timeout) and stale_timeout > 0):
-                raise ValueError("stale_timeout must be a positive finite number")
+        timeout = _validate_positive_timeout(timeout, "timeout")
+        retransmit_timeout = _validate_positive_timeout(
+            retransmit_timeout, "retransmit_timeout"
+        )
+        stale_timeout = _validate_positive_timeout(stale_timeout, "stale_timeout")
         max_retries = int(max_retries)
         if max_retries < 0:
             raise ValueError("max_retries must be non-negative")
@@ -1280,15 +1316,16 @@ class TFTPServer:
             else (timeout if timeout is not None else state.STATE_RETRANSMIT_TIMEOUT)
         )
         self.max_retries = max_retries
-        if stale_timeout is not None:
-            self.stale_timeout = stale_timeout
-        else:
-            self.stale_timeout = float(
+        self.stale_timeout = (
+            stale_timeout
+            if stale_timeout is not None
+            else float(
                 max(
                     state.STATE_TIMEOUT_SECS,
                     self.retransmit_timeout * max(2, self.max_retries + 1),
                 )
             )
+        )
         self.dally_timeout = float(max(1.0, self.retransmit_timeout * 2.0))
         self.client_registry = {}
         self.clients = self.client_registry
@@ -1316,6 +1353,23 @@ class TFTPServer:
             raise TFTPServerConfigurationError("The specified TFTP root does not exist")
 
         self.ip, self.netmask = get_ip_config_for_iface(self.iface)
+        self._init_io(port)
+
+        # Reflect the actual bound port (useful with port=0).
+        self.server_address = self._sock.getsockname()
+        self.port = self.server_address[1]
+        self.address = self.server_address
+        self.server = _TFTPServerAdapter(self)
+        self._handler = TFTPServerHandler.create_dispatcher(self.server)
+
+        # Add callback notifications only when requested, and remember the
+        # handler so it can be removed on close.
+        if notification_callbacks:
+            self._notification_handler = notify.CallbackEngine.install(
+                l, notification_callbacks
+            )
+
+    def _init_io(self, port):
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self._sock = sock
@@ -1342,45 +1396,25 @@ class TFTPServer:
             self._close_io()
             raise
 
-        # Reflect the actual bound port (useful with port=0).
-        self.server_address = self._sock.getsockname()
-        self.port = self.server_address[1]
-        self.address = self.server_address
-        self.server = _TFTPServerAdapter(self)
-        self._handler = TFTPServerHandler.create_dispatcher(self.server)
-
-        # Add callback notifications only when requested, and remember the
-        # handler so it can be removed on close.
-        if notification_callbacks:
-            self._notification_handler = notify.CallbackEngine.install(
-                l, notification_callbacks
-            )
-
     def _close_io(self):
         selector = self._selector
         self._selector = None
         self._write_registered = False
         if selector is not None:
-            try:
+            with contextlib.suppress(OSError):
                 selector.close()
-            except OSError:
-                pass
         for attr in ("_sock", "_wake_r", "_wake_w"):
             s = getattr(self, attr, None)
             setattr(self, attr, None)
             if s is not None:
-                try:
+                with contextlib.suppress(OSError):
                     s.close()
-                except OSError:
-                    pass
 
     def _wake_loop(self):
         wake_w = self._wake_w
         if wake_w is not None:
-            try:
+            with contextlib.suppress(OSError):
                 wake_w.send(b"\x01")
-            except OSError:
-                pass
 
     def _drain_wakeup(self):
         wake_r = self._wake_r
@@ -1519,67 +1553,66 @@ class TFTPServer:
             finally:
                 pkt_mv.release()
 
-    def _service_transfers(self):
-        now = time.monotonic()
-        for peer, peer_state in list(self.client_registry.items()):
-            timeout = peer_state.get_timeout(self.retransmit_timeout)
-            effective_stale = self.stale_timeout
-            if proto.TFTP_OPTION_TIMEOUT in peer_state.opts:
-                effective_stale = max(
-                    effective_stale, timeout * max(2, self.max_retries + 1)
-                )
-            if now - peer_state.last_seen > effective_stale:
-                extra = (
-                    peer_state.extra(notify.TRANSFER_FAILED)
-                    if peer_state.state != state.STATE_ERROR
-                    else None
-                )
-                l.debug("Removed stale peer %s:%d.", *peer, extra=extra)
-                if peer_state.op == proto.OP_WRQ:
-                    peer_state.purge()
-                else:
-                    peer_state.close_file()
-                self.client_registry.pop(peer, None)
-                continue
+    def _drop_transfer(self, peer, peer_state):
+        if peer_state.op == proto.OP_WRQ:
+            peer_state.purge()
+        else:
+            peer_state.close_file()
+        self.client_registry.pop(peer, None)
 
-            if peer_state.done:
-                peer_state.close_file()
-                self.client_registry.pop(peer, None)
-                continue
-            if peer_state.state == state.STATE_ERROR:
-                continue
+    def _retransmit_peer(self, peer, peer_state):
+        if peer_state.retransmit_count >= self.max_retries:
+            l.debug(
+                "Retransmission limit exceeded for peer %s:%d.",
+                *peer,
+                extra=peer_state.extra(notify.TRANSFER_FAILED),
+            )
+            self._drop_transfer(peer, peer_state)
+            return
 
-            if not peer_state.should_retransmit(now, timeout):
-                continue
+        packets = peer_state.retransmit_packets()
+        if not packets:
+            # Nothing to resend: do not refresh the activity timer, so
+            # the transfer can still go stale normally.
+            return
+        sent_any = False
+        for packet in packets:
+            if self._send_datagram(packet, peer):
+                sent_any = True
+        if not sent_any:
+            return
+        peer_state.retransmit_count += 1
+        peer_state.mark_sent()
+        l.debug("Retransmitting %d packet(s) to %s:%d.", len(packets), *peer)
 
-            if peer_state.retransmit_count >= self.max_retries:
-                l.debug(
-                    "Retransmission limit exceeded for peer %s:%d.",
-                    *peer,
-                    extra=peer_state.extra(notify.TRANSFER_FAILED),
-                )
-                if peer_state.op == proto.OP_WRQ:
-                    peer_state.purge()
-                else:
-                    peer_state.close_file()
-                self.client_registry.pop(peer, None)
-                continue
+    def _service_transfer(self, peer, peer_state, now):
+        timeout = peer_state.get_timeout(self.retransmit_timeout)
+        effective_stale = self.stale_timeout
+        if proto.TFTP_OPTION_TIMEOUT in peer_state.opts:
+            effective_stale = max(
+                effective_stale, timeout * max(2, self.max_retries + 1)
+            )
+        if now - peer_state.last_seen > effective_stale:
+            extra = (
+                peer_state.extra(notify.TRANSFER_FAILED)
+                if peer_state.state != state.STATE_ERROR
+                else None
+            )
+            l.debug("Removed stale peer %s:%d.", *peer, extra=extra)
+            self._drop_transfer(peer, peer_state)
+            return
 
-            packets = peer_state.retransmit_packets()
-            if not packets:
-                # Nothing to resend: do not refresh the activity timer, so
-                # the transfer can still go stale normally.
-                continue
-            sent_any = False
-            for packet in packets:
-                if self._send_datagram(packet, peer):
-                    sent_any = True
-            if not sent_any:
-                continue
-            peer_state.retransmit_count += 1
-            peer_state.mark_sent()
-            l.debug("Retransmitting %d packet(s) to %s:%d.", len(packets), *peer)
+        if peer_state.done:
+            peer_state.close_file()
+            self.client_registry.pop(peer, None)
+            return
+        if peer_state.state == state.STATE_ERROR:
+            return
+        if not peer_state.should_retransmit(now, timeout):
+            return
+        self._retransmit_peer(peer, peer_state)
 
+    def _expire_dally_peers(self, now):
         for peer, peer_state in list(self.dally_registry.items()):
             dally_until = peer_state.dally_until or 0
             if now >= dally_until:
@@ -1587,22 +1620,86 @@ class TFTPServer:
                 self.dally_registry.pop(peer, None)
                 l.debug("Removed dallying peer %s:%d.", *peer)
 
-    def serve_forever(self, poll_interval=None):
+    def _service_transfers(self):
+        now = time.monotonic()
+        for peer, peer_state in list(self.client_registry.items()):
+            self._service_transfer(peer, peer_state, now)
+        self._expire_dally_peers(now)
+
+    def _begin_serve(self):
         with self._state_lock:
             if self._closed or self._selector is None or self._sock is None:
                 self._serve_started.set()
-                return
+                return False
             if self._serving:
                 self._serve_started.set()
-                return
+                return False
             if self._shutdown_requested.is_set():
                 self._shutdown_requested.clear()
                 self._serve_started.set()
-                return
+                return False
             self._serve_done.clear()
             self._serve_thread = threading.current_thread()
             self._serving = True
             self._serve_started.set()
+            return True
+
+    def _end_serve(self):
+        with self._state_lock:
+            self._serving = False
+            self._serve_thread = None
+            if not self._closed:
+                self._shutdown_requested.clear()
+            self._serve_done.set()
+
+    def _compute_select_timeout(self, now, next_maintenance, maintenance_interval):
+        if (
+            self._send_queue
+            and now >= self._send_backoff_until
+            and (self._send_backoff_until > 0.0 or not self._write_registered)
+        ):
+            self._flush_send_queue()
+            now = time.monotonic()
+
+        has_peers = bool(self.client_registry or self.dally_registry)
+        maintenance_wait = max(0.0, next_maintenance - now) if has_peers else 0.25
+        if not self._send_queue:
+            return maintenance_wait
+
+        if self._send_backoff_until > now:
+            timeout = self._send_backoff_until - now
+        elif self._write_registered:
+            timeout = maintenance_interval
+        else:
+            self._send_backoff_until = now + _SEND_BACKOFF_SECS
+            timeout = _SEND_BACKOFF_SECS
+        return min(timeout, maintenance_wait) if has_peers else timeout
+
+    def _handle_selector_events(self, events, recv_buf, recv_mv):
+        for key, mask in events:
+            if key.data == _WAKE_KEY:
+                self._drain_wakeup()
+                continue
+            if key.data != _SOCK_KEY:
+                continue
+            if mask & selectors.EVENT_WRITE:
+                self._flush_send_queue()
+            if mask & selectors.EVENT_READ:
+                self._read_datagrams(recv_buf, recv_mv)
+
+    def _select_events(self, selector, timeout):
+        try:
+            return selector.select(timeout=timeout)
+        except InterruptedError:
+            return []
+        except (OSError, ValueError):
+            if self._shutdown_requested.is_set() or self._closed:
+                return None
+            raise
+
+    def serve_forever(self, poll_interval=None):
+        if not self._begin_serve():
+            return
 
         maintenance_interval = min(0.1, max(0.01, self.retransmit_timeout / 4.0))
         if poll_interval is not None:
@@ -1623,52 +1720,14 @@ class TFTPServer:
                 if selector is None:
                     break
 
-                now = time.monotonic()
-                if self._send_queue:
-                    if now >= self._send_backoff_until and (
-                        self._send_backoff_until > 0.0 or not self._write_registered
-                    ):
-                        self._flush_send_queue()
-                        now = time.monotonic()
-                    if self._send_queue:
-                        if self._send_backoff_until > now:
-                            timeout = self._send_backoff_until - now
-                        elif self._write_registered:
-                            timeout = maintenance_interval
-                        else:
-                            self._send_backoff_until = now + _SEND_BACKOFF_SECS
-                            timeout = _SEND_BACKOFF_SECS
-                    elif self.client_registry or self.dally_registry:
-                        timeout = max(0.0, next_maintenance - now)
-                    else:
-                        timeout = 0.25
-                elif self.client_registry or self.dally_registry:
-                    timeout = max(0.0, next_maintenance - now)
-                else:
-                    timeout = 0.25
+                timeout = self._compute_select_timeout(
+                    time.monotonic(), next_maintenance, maintenance_interval
+                )
+                events = self._select_events(selector, timeout)
+                if events is None:
+                    break
 
-                if self.client_registry or self.dally_registry:
-                    timeout = min(timeout, max(0.0, next_maintenance - now))
-
-                try:
-                    events = selector.select(timeout=timeout)
-                except InterruptedError:
-                    continue
-                except (OSError, ValueError):
-                    if self._shutdown_requested.is_set() or self._closed:
-                        break
-                    raise
-
-                for key, mask in events:
-                    if key.data == _WAKE_KEY:
-                        self._drain_wakeup()
-                        continue
-                    if key.data == _SOCK_KEY:
-                        if mask & selectors.EVENT_WRITE:
-                            self._flush_send_queue()
-                        if mask & selectors.EVENT_READ:
-                            self._read_datagrams(recv_buf, recv_mv)
-
+                self._handle_selector_events(events, recv_buf, recv_mv)
                 if self._shutdown_requested.is_set() or self._closed:
                     break
 
@@ -1679,12 +1738,7 @@ class TFTPServer:
                     next_maintenance = now + maintenance_interval
         finally:
             recv_mv.release()
-            with self._state_lock:
-                self._serving = False
-                self._serve_thread = None
-                if not self._closed:
-                    self._shutdown_requested.clear()
-                self._serve_done.set()
+            self._end_serve()
 
     def shutdown(self):
         current = threading.current_thread()
