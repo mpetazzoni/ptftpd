@@ -15,7 +15,7 @@ happens on `main`.
   `2.0.0`); `pyproject.toml` reads it via hatchling. The tag must be
   `ptftpd-<version>`. `publish.yml` asserts the release tag matches the
   version; never hardcode a version in the workflow.
-- **Changelog and PR:** add the matching `CHANGELOG.rst` and
+- **Changelog and PR:** add the matching `CHANGELOG.md` and
   `debian/changelog` entries, open a PR to `main`, and merge only when all
   workflows are green on `main`:
   - `ci.yml`: pytest on Python 3.11–3.15; pre-commit, `uv build`,
@@ -41,7 +41,7 @@ git status --porcelain                      # must be empty
 
 VERSION=$(uv run --frozen python -c 'from ptftplib.version import version; print(version)')
 echo "Releasing ptftpd-$VERSION"
-grep -n "^${VERSION} " CHANGELOG.rst
+grep -n "^## ${VERSION} " CHANGELOG.md
 head -n 1 debian/changelog   # expect: ptftpd (<VERSION>-1) unstable; ...
 
 RELEASE_SHA=$(git rev-parse HEAD)
@@ -116,7 +116,7 @@ attestations for the published files.
   ```
 
 - **Version already on PyPI:** do not reuse it or its tag. Bump
-  `ptftplib/version.py` and `CHANGELOG.rst`, merge a PR to `main`, and release
+  `ptftplib/version.py` and `CHANGELOG.md`, merge a PR to `main`, and release
   the new `ptftpd-<version>`.
 - **Transient rerun:** only if the commit/version is correct and no files
   reached PyPI, run `gh run rerun "$RUN_ID" --failed`. Otherwise fix forward.
@@ -130,7 +130,7 @@ Debian/Ubuntu packages use source format `3.0 (quilt)` with versions in
 
 - **New upstream release:** prepend a matching `ptftpd (<version>-1) unstable`
   entry with a valid RFC 2822 timestamp to `debian/changelog` in the same PR
-  as the `ptftplib/version.py` and `CHANGELOG.rst` bump.
+  as the `ptftplib/version.py` and `CHANGELOG.md` bump.
 - **Local build and smoke tests:** run `bash scripts/build-debs.sh [OUTPUT_DIR]`
   (requires Docker or Colima). This builds inside `debian:trixie`, runs the
   pytest suite and `lintian` (failing on errors), exports the `.deb` files to

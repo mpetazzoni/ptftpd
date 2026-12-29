@@ -11,7 +11,7 @@ RUN apt-get update \
 WORKDIR /app
 # Copy only what is needed to build and run the tests; this keeps the build
 # context small and avoids pulling in local virtualenvs or VCS metadata.
-COPY pyproject.toml README.rst COPYING /app/
+COPY pyproject.toml README.md COPYING /app/
 COPY ptftplib /app/ptftplib
 COPY bin /app/bin
 COPY tests/integration /app/tests/integration

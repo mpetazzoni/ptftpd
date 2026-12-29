@@ -7,7 +7,7 @@ name = "ptftpd"
 dynamic = ["version"]
 description = "pTFTPd, a pure-Python TFTP and PXE tool suite"
 requires-python = ">=3.11"
-readme = "README.rst"
+readme = "README.md"
 authors = [
   { name = "Maxime Petazzoni", email = "maxime.petazzoni@bulix.org" },
 ]
@@ -54,9 +54,9 @@ include = [
   "/ptftplib",
   "/doc",
   "/tests",
-  "/README.rst",
+  "/README.md",
   "/COPYING",
-  "/CHANGELOG.rst",
+  "/CHANGELOG.md",
   "/AUTHORS",
 ]
 
