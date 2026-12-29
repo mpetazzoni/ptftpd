@@ -116,7 +116,7 @@ sudo pxed -s 192.168.1.100-192.168.1.199 \
     eth0 /srv/tftp pxelinux.0
 ```
 
-`pxed` accepts the same `-s`/`--scope`, `-g`/`--gateway`, `-t`/`--tftp-server`, `-a`/`--answer-all-dhcp-requests`, `-n`/`--name-servers` (up to 3), `--accept-known-clients`, and `-v`/`-D` options as `dhcpd`, plus `-r`/`--rfc1350` for strict RFC 1350 TFTP.
+`pxed` accepts the same `-s`/`--scope`, `-g`/`--gateway`, `-t`/`--tftp-server`, `-a`/`--answer-all-dhcp-requests`, `-n`/`--name-servers` (up to 3), `--accept-known-clients`, and `-v`/`-D` options as `dhcpd`, plus `-r`/`--rfc1350`, `--timeout`, and `--stale-timeout` for TFTP.
 
 ### Standalone TFTP server (`ptftpd`)
 

@@ -24,7 +24,8 @@ import sys
 
 from ptftplib.bootpserver import main
 
-try:
-    sys.exit(main())
-except KeyboardInterrupt:
-    pass
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

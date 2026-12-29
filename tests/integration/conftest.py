@@ -155,9 +155,40 @@ class ProcessHandle:
             pass
 
 
+_TOOL_MODULES = {
+    "ptftpd": "ptftplib.tftpserver",
+    "ptftp": "ptftplib.tftpclient",
+    "dhcpd": "ptftplib.dhcpserver",
+    "bootpd": "ptftplib.bootpserver",
+    "pxed": "ptftplib.pxeserver",
+}
+
+
+def _cli_command(tool, args=()):
+    """Build argv to invoke a pTFTPd CLI tool.
+
+    Uses the wrapper script under ``bin/`` when present, falling back to
+    ``python -m <module>`` (or an installed script on PATH) if ``bin/`` is
+    absent (for example when running tests against an installed package).
+    """
+    script = BIN_DIR / tool
+    if script.is_file():
+        base = [sys.executable, str(script)]
+    elif tool in _TOOL_MODULES:
+        base = [sys.executable, "-m", _TOOL_MODULES[tool]]
+    else:
+        installed = shutil.which(tool)
+        if installed is None:
+            raise FileNotFoundError(
+                f"CLI tool {tool!r} not found in {BIN_DIR} or on PATH"
+            )
+        base = [installed]
+    return base + [str(a) for a in args]
+
+
 def start_cli_process(tool, args=(), cwd=None):
     """Start a repository CLI script in a new process group."""
-    argv = [sys.executable, str(BIN_DIR / tool)] + [str(a) for a in args]
+    argv = _cli_command(tool, args)
     proc = subprocess.Popen(
         argv,
         cwd=str(cwd or REPO_ROOT),
@@ -174,7 +205,7 @@ def start_cli_process(tool, args=(), cwd=None):
 
 def run_cli_process(tool, args=(), cwd=None, input_text=None, timeout=30.0):
     """Run a repository CLI script to completion and capture its output."""
-    argv = [sys.executable, str(BIN_DIR / tool)] + [str(a) for a in args]
+    argv = _cli_command(tool, args)
     kwargs = {
         "cwd": str(cwd or REPO_ROOT),
         "env": build_cli_env(),

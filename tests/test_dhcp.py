@@ -1,5 +1,8 @@
+import errno
 import ipaddress
+import socket
 import struct
+import threading
 
 import pytest
 
@@ -56,14 +59,22 @@ def build_dhcp_request(
     mac=CLIENT_MAC,
     eth_src=None,
     eth_type=0x0800,
+    ip_version=4,
+    ip_frag=0,
     ip_proto=17,
+    ip_total_len=None,
     src_port=68,
     dst_port=67,
+    udp_len=None,
     cookie=0x63825363,
     options=None,
     bootp_op=1,
+    htype=1,
+    hlen=6,
+    flags=0,
     chaddr=None,
     ciaddr="0.0.0.0",
+    eth_padding=b"",
 ):
     if options is None:
         options = _options(op=op)
@@ -74,12 +85,12 @@ def build_dhcp_request(
     dhcp = struct.pack(
         "!BBBBIHH4s4s4s4s16s64s128sL",
         bootp_op,
-        1,
-        6,
+        htype,
+        hlen,
         0,
         xid,
         0,
-        0,
+        flags,
         ipaddress.IPv4Address(ciaddr).packed,
         b"\x00" * 4,
         b"\x00" * 4,
@@ -90,13 +101,25 @@ def build_dhcp_request(
         cookie,
     )
     dhcp += options
-    udp = struct.pack("!HHHH", src_port, dst_port, 8 + len(dhcp), 0)
-    total = 20 + len(udp) + len(dhcp)
+    actual_udp_len = 8 + len(dhcp) if udp_len is None else udp_len
+    udp = struct.pack("!HHHH", src_port, dst_port, actual_udp_len, 0)
+    total = 20 + len(udp) + len(dhcp) if ip_total_len is None else ip_total_len
+    ver_ihl = (ip_version << 4) | 5
     ip = struct.pack(
-        "!BBHHHBBH4s4s", 0x45, 0, total, 0, 0, 64, ip_proto, 0, b"\x00" * 4, b"\xff" * 4
+        "!BBHHHBBH4s4s",
+        ver_ihl,
+        0,
+        total,
+        0,
+        ip_frag,
+        64,
+        ip_proto,
+        0,
+        b"\x00" * 4,
+        b"\xff" * 4,
     )
     eth = struct.pack("!6s6sH", b"\xff" * 6, eth_src, eth_type)
-    return eth + ip + udp + dhcp
+    return eth + ip + udp + dhcp + eth_padding
 
 
 def make_server(**kwargs):
@@ -138,7 +161,10 @@ def test_options_parser_bytes():
 
 
 def test_options_parser_truncated():
-    assert list(_dhcp_options(bytes([60, 10, 1, 2]))) == [(60, b"\x01\x02")]
+    assert list(_dhcp_options(bytes([60, 10, 1, 2]))) == []
+    assert list(_dhcp_options(_opt(53, b"\x01") + bytes([60, 10, 1, 2]))) == [
+        (53, b"\x01")
+    ]
     assert list(_dhcp_options(b"")) == []
 
 
@@ -291,7 +317,8 @@ def test_encode_reply_discover_bytes_and_fields():
         ipaddress.IPv4Address("1.1.1.1").packed
         + ipaddress.IPv4Address("8.8.8.8").packed
     )
-    assert dhcp[240:].endswith(b"\xff")
+    assert len(dhcp) >= dhcpserver.BOOTP_PACKET_SIZE
+    assert dhcp[240:].rstrip(b"\x00").endswith(b"\xff")
 
 
 def test_encode_reply_request_is_ack():
@@ -977,8 +1004,8 @@ def test_answer_all_still_answers_non_pxe():
 
 
 def test_cli_parser_options():
-    parser = dhcpserver.build_option_parser()
-    options, args = parser.parse_args(
+    parser = dhcpserver.build_arg_parser()
+    options = parser.parse_args(
         [
             "-t",
             "10.0.0.2",
@@ -999,7 +1026,8 @@ def test_cli_parser_options():
             "pxelinux.0",
         ]
     )
-    assert args == ["eth0", "pxelinux.0"]
+    assert options.iface == "eth0"
+    assert options.bootfile == "pxelinux.0"
     assert options.tftp_server == "10.0.0.2"
     assert options.router == "10.0.0.1"
     assert options.answer_all_requests
@@ -1092,3 +1120,466 @@ def test_expired_manual_allocation_is_pruned_on_request():
     assert server.ips_allocated["192.168.1.10"] == server.leases["02:00:00:00:00:62"][1]
     assert server.ips_allocated["192.168.1.11"] == now + 100
     assert server.ips_allocated["192.168.1.12"] == now + 100
+
+
+def test_get_ip_config_rejects_oversized_or_empty_interface_name():
+    with pytest.raises(ValueError):
+        dhcpserver.get_ip_config_for_iface("")
+    with pytest.raises(ValueError):
+        dhcpserver.get_ip_config_for_iface("a" * 16)
+    with pytest.raises(ValueError):
+        dhcpserver.get_ip_config_for_iface("eth0\x00")
+    # Multi-byte UTF-8 exceeding 15 bytes even with fewer than 15 chars.
+    with pytest.raises(ValueError):
+        dhcpserver.get_ip_config_for_iface("é" * 8)
+
+
+def test_parse_strict_ipv4_udp_bootp_headers():
+    # Bad IPv4 version nibble
+    with pytest.raises(NotDhcpPacketError):
+        DhcpPacket(build_dhcp_request(ip_version=6))
+    # Fragmented IPv4: MF bit or non-zero fragment offset rejected
+    with pytest.raises(NotDhcpPacketError):
+        DhcpPacket(build_dhcp_request(ip_frag=0x2000))
+    with pytest.raises(NotDhcpPacketError):
+        DhcpPacket(build_dhcp_request(ip_frag=0x0001))
+    # DF bit alone (0x4000) is unfragmented and allowed
+    pkt = DhcpPacket(build_dhcp_request(ip_frag=0x4000))
+    assert pkt.op == 1
+    # ip_total_len smaller than header + UDP header or larger than buffer
+    with pytest.raises(NotDhcpPacketError):
+        DhcpPacket(build_dhcp_request(ip_total_len=24))
+    with pytest.raises(NotDhcpPacketError):
+        DhcpPacket(build_dhcp_request(ip_total_len=9999))
+    # udp_len smaller than 8 + 240 or larger than udp_packet
+    with pytest.raises(NotDhcpPacketError):
+        DhcpPacket(build_dhcp_request(udp_len=8 + 200))
+    with pytest.raises(NotDhcpPacketError):
+        DhcpPacket(build_dhcp_request(udp_len=9999))
+    # Non-BOOTPREQUEST op, non-Ethernet htype, non-6 hlen
+    with pytest.raises(NotDhcpPacketError):
+        DhcpPacket(build_dhcp_request(bootp_op=2))
+    with pytest.raises(NotDhcpPacketError):
+        DhcpPacket(build_dhcp_request(htype=6))
+    with pytest.raises(NotDhcpPacketError):
+        DhcpPacket(build_dhcp_request(hlen=4))
+
+
+def test_parse_ignores_ethernet_padding_after_udp_len():
+    # Options without PXEClient and without END marker; trailing Ethernet
+    # padding contains a spoofed Option 60 that must never be parsed.
+    raw_opts = _opt(53, b"\x01")
+    spoofed_padding = _opt(60, b"PXEClient:Spoof") + b"\xff"
+    pkt_bytes = build_dhcp_request(options=raw_opts, eth_padding=spoofed_padding)
+    pkt = DhcpPacket(pkt_bytes)
+    assert not pkt.is_pxe_request
+    assert pkt.unknown_options == []
+
+
+def test_parse_option_53_requires_single_byte():
+    with pytest.raises(NotDhcpPacketError):
+        DhcpPacket(build_dhcp_request(options=_opt(53, b"") + b"\xff"))
+    with pytest.raises(NotDhcpPacketError):
+        DhcpPacket(build_dhcp_request(options=_opt(53, b"\x01\x02") + b"\xff"))
+
+
+def test_rfc2131_flags_ciaddr_and_300_byte_padding():
+    server = make_server()
+
+    # DHCPOFFER: echoes flags, zeros ciaddr even if request had one, padded >= 300.
+    discover = DhcpPacket(
+        build_dhcp_request(
+            op=1,
+            flags=0x8000,
+            ciaddr="192.168.1.99",
+            options=_options(op=1, pxe=True),
+        )
+    )
+    assert discover.flags == 0x8000
+    offer = server.encode_dhcp_reply(discover, "192.168.1.50")
+    dhcp_offer, opts_offer, _ = _reply_options(offer)
+    assert len(dhcp_offer) >= 300
+    assert struct.unpack("!H", dhcp_offer[10:12])[0] == 0x8000
+    assert dhcp_offer[12:16] == b"\x00" * 4
+    assert opts_offer[53] == b"\x02"
+
+    # DHCPACK: echoes flags AND echoes request ciaddr, padded >= 300.
+    request = DhcpPacket(
+        build_dhcp_request(
+            op=3,
+            flags=0x8000,
+            ciaddr="192.168.1.50",
+            options=_options(op=3, pxe=True),
+        )
+    )
+    ack = server.encode_dhcp_reply(request, "192.168.1.50")
+    dhcp_ack, opts_ack, _ = _reply_options(ack)
+    assert len(dhcp_ack) >= 300
+    assert struct.unpack("!H", dhcp_ack[10:12])[0] == 0x8000
+    assert dhcp_ack[12:16] == ipaddress.IPv4Address("192.168.1.50").packed
+    assert opts_ack[53] == b"\x05"
+
+    # DHCPNAK: echoes flags, zeros ciaddr, padded >= 300.
+    nak = server.encode_dhcp_reply(request, "0.0.0.0", nak=True)
+    dhcp_nak, opts_nak, _ = _reply_options(nak)
+    assert len(dhcp_nak) >= 300
+    assert struct.unpack("!H", dhcp_nak[10:12])[0] == 0x8000
+    assert dhcp_nak[12:16] == b"\x00" * 4
+    assert opts_nak[53] == b"\x06"
+
+
+def test_accept_known_clients_refreshes_expiry_on_renewal(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(dhcpserver.time, "time", lambda: clock[0])
+    server = make_server(scope="192.168.1.10-192.168.1.20", accept_known_clients=True)
+    server.sock = FakeSocket()
+    mac = b"\x02\x00\x00\x00\x00\x93"
+    mac_str = "02:00:00:00:00:93"
+
+    pxe = DhcpPacket(
+        build_dhcp_request(op=1, mac=mac, options=_options(op=1, pxe=True))
+    )
+    assert server.handle_dhcp_request(pxe) is not None
+    initial_expiry = server._known_pxe_client_expiry[mac_str]
+    assert initial_expiry == 1000.0 + dhcpserver.DHCP_KNOWN_CLIENT_TIMEOUT
+
+    # Renew as non-PXE client midway through the window; expiry must extend.
+    clock[0] = 1000.0 + 600.0
+    renew = DhcpPacket(build_dhcp_request(op=3, mac=mac, options=_options(op=3)))
+    assert server.handle_dhcp_request(renew) is not None
+    assert (
+        server._known_pxe_client_expiry[mac_str]
+        == clock[0] + dhcpserver.DHCP_KNOWN_CLIENT_TIMEOUT
+    )
+
+    # Past the original expiry, the actively renewing client is still accepted.
+    clock[0] = initial_expiry + 10.0
+    renew2 = DhcpPacket(build_dhcp_request(op=3, mac=mac, options=_options(op=3)))
+    assert server.handle_dhcp_request(renew2) is not None
+
+
+def test_server_id_mismatch_releases_tentative_discover_lease():
+    server = make_server(scope="192.168.1.40-192.168.1.40")
+    server.sock = FakeSocket()
+    mac1 = b"\x02\x00\x00\x00\x00\xa1"
+    mac2 = b"\x02\x00\x00\x00\x00\xa2"
+
+    # mac1 gets tentative lease on the sole IP in scope.
+    discover1 = DhcpPacket(
+        build_dhcp_request(op=1, mac=mac1, options=_options(op=1, pxe=True))
+    )
+    assert server.handle_dhcp_request(discover1) is not None
+    assert "02:00:00:00:00:a1" in server.leases
+
+    # mac1 selects another DHCP server -> tentative lease is released.
+    other_req = DhcpPacket(
+        build_dhcp_request(
+            op=3,
+            mac=mac1,
+            options=_options(
+                op=3, pxe=True, requested_ip="192.168.1.40", server_id="192.168.1.2"
+            ),
+        )
+    )
+    assert server.handle_dhcp_request(other_req) is None
+    assert server.leases == {}
+    assert server.ips_allocated == {}
+
+    # mac2 can now immediately allocate 192.168.1.40.
+    discover2 = DhcpPacket(
+        build_dhcp_request(op=1, mac=mac2, options=_options(op=1, pxe=True))
+    )
+    assert server.handle_dhcp_request(discover2) is not None
+    assert server.leases["02:00:00:00:00:a2"][0] == "192.168.1.40"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"netmask": "0.0.0.0"},
+        {"netmask": "255.0.255.0"},
+        {"netmask": "0.0.0.255"},
+        {"netmask": "0.0.0.1"},
+        {"mac": ""},
+        {"mac": "not-a-mac"},
+        {"mac": "02:aa:bb:cc:dd"},
+        {"mac": "gg:aa:bb:cc:dd:ee"},
+        {"mac": "02:aa:bb:cc:dd:ee\n"},
+        {"name_servers": ["1.1.1.1"] * 64},
+    ],
+)
+def test_server_init_rejects_invalid_netmask_mac_and_dns_count(kwargs):
+    with pytest.raises(ValueError):
+        make_server(**kwargs)
+
+
+def test_server_init_allows_63_name_servers():
+    server = make_server(name_servers=["1.1.1.1"] * 63)
+    assert len(server.name_servers) == 63
+
+
+def test_server_init_rejects_oversized_or_nul_bootfile():
+    with pytest.raises(ValueError):
+        DHCPServer(
+            "eth0",
+            "x" * 128,
+            ip=SERVER_IP,
+            netmask=NETMASK,
+            mac=SERVER_MAC,
+        )
+    with pytest.raises(ValueError):
+        DHCPServer(
+            "eth0",
+            "é" * 64,  # 128 UTF-8 bytes
+            ip=SERVER_IP,
+            netmask=NETMASK,
+            mac=SERVER_MAC,
+        )
+    with pytest.raises(ValueError):
+        DHCPServer(
+            "eth0",
+            "pxe\x00linux",
+            ip=SERVER_IP,
+            netmask=NETMASK,
+            mac=SERVER_MAC,
+        )
+    ok = DHCPServer(
+        "eth0",
+        "x" * 127,
+        ip=SERVER_IP,
+        netmask=NETMASK,
+        mac=SERVER_MAC,
+    )
+    assert len(dhcpserver._pack_str(ok.bootfile, 128)) == 128
+    assert dhcpserver._pack_str(ok.bootfile, 128).endswith(b"\x00")
+
+
+def test_server_init_empty_ip_does_not_fallback_to_ip_config():
+    cfg = (SERVER_IP, NETMASK, SERVER_MAC)
+    with pytest.raises(ValueError):
+        DHCPServer("eth0", "pxelinux.0", ip="", ip_config=cfg)
+    with pytest.raises(ValueError):
+        DHCPServer("eth0", "pxelinux.0", netmask="", ip_config=cfg)
+    with pytest.raises(ValueError):
+        DHCPServer("eth0", "pxelinux.0", mac="", ip_config=cfg)
+
+
+def test_server_init_closes_socket_if_bind_fails(monkeypatch):
+    closed = {"flag": False}
+
+    class FakeRawSocket:
+        def bind(self, _addr):
+            raise OSError(errno.ENODEV, "No such device")
+
+        def close(self):
+            closed["flag"] = True
+
+    monkeypatch.setattr(dhcpserver.sys, "platform", "linux")
+    monkeypatch.setattr(socket, "PF_PACKET", 17, raising=False)
+    monkeypatch.setattr(socket, "socket", lambda *_a, **_k: FakeRawSocket())
+
+    with pytest.raises(OSError):
+        make_server(create_socket=True)
+    assert closed["flag"] is True
+
+
+def test_serve_forever_retries_transient_oserror_and_stops_on_fatal():
+    server = make_server(scope="192.168.1.10-192.168.1.20")
+    valid = build_dhcp_request(op=1, options=_options(op=1, pxe=True))
+    events = [
+        OSError(errno.ENOBUFS, "No buffer space available"),
+        OSError(errno.ENETDOWN, "Network is down"),
+        valid,
+        OSError(errno.EBADF, "Bad file descriptor"),
+    ]
+
+    class FlakySocket:
+        def __init__(self):
+            self.sent = []
+
+        def recv(self, _size):
+            item = events.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        def send(self, data):
+            self.sent.append(data)
+
+    sock = FlakySocket()
+    server.sock = sock
+    with pytest.raises(OSError) as excinfo:
+        server.serve_forever()
+    assert excinfo.value.errno == errno.EBADF
+    assert len(sock.sent) == 1
+
+
+def test_serve_forever_selector_shutdown_and_close():
+    server = make_server(scope="192.168.1.10-192.168.1.20")
+    srv_sock, cli_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    server.sock = srv_sock
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        cli_sock.send(build_dhcp_request(op=1, options=_options(op=1, pxe=True)))
+        cli_sock.settimeout(2.0)
+        reply = cli_sock.recv(4096)
+        _dhcp, options, _ = _reply_options(reply)
+        assert options[53] == b"\x02"
+
+        server.shutdown()
+        thread.join(timeout=2.0)
+        assert not thread.is_alive()
+    finally:
+        server.close()
+        cli_sock.close()
+    assert server.sock is None
+
+
+def test_choose_ip_passes_consistent_now(monkeypatch):
+    # Ensure _choose_ip does not call time.time() again when now is supplied.
+    server = make_server(scope="192.168.1.10-192.168.1.20")
+    mac = "02:00:00:00:00:c1"
+    server._record_lease(mac, "192.168.1.15", now=1000.0)
+    pkt = DhcpPacket(build_dhcp_request(op=1, options=_options(op=1, pxe=True)))
+
+    def fail_time():
+        raise AssertionError("time.time() should not be called when now is provided")
+
+    monkeypatch.setattr(dhcpserver.time, "time", fail_time)
+    assert server._choose_ip(pkt, mac, now=1050.0) == "192.168.1.15"
+
+
+def test_main_keyboard_interrupt_returns_130_and_cleans_up_handler(monkeypatch):
+    closed = {"flag": False}
+
+    class InterruptedServer:
+        def __init__(self, *a, **k):
+            pass
+
+        def serve_forever(self):
+            raise KeyboardInterrupt()
+
+        def close(self):
+            closed["flag"] = True
+
+    monkeypatch.setattr(dhcpserver, "DHCPServer", InterruptedServer)
+    before = list(dhcpserver.l.handlers)
+    rc = dhcpserver.main(["eth0", "pxelinux.0"])
+    assert rc == 130
+    assert closed["flag"] is True
+    assert dhcpserver.l.handlers == before
+
+
+def test_main_dns_limit_and_usage_route_to_stderr(capsys):
+    rc = dhcpserver.main(
+        [
+            "-n",
+            "1.1.1.1",
+            "-n",
+            "1.1.1.2",
+            "-n",
+            "1.1.1.3",
+            "-n",
+            "1.1.1.4",
+            "eth0",
+            "pxelinux.0",
+        ]
+    )
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "up to 3 DNS servers" in captured.err
+    assert captured.out == ""
+
+    assert dhcpserver.main([]) == 1
+    captured = capsys.readouterr()
+    assert "usage:" in captured.err.lower()
+    assert captured.out == ""
+
+
+def test_open_wakeup_pair_closes_sockets_on_setblocking_error(monkeypatch):
+    from ptftplib import _netboot
+
+    closed = []
+
+    class FakeSock:
+        def __init__(self, name, fail=False):
+            self.name = name
+            self.fail = fail
+
+        def setblocking(self, _flag):
+            if self.fail:
+                raise OSError(errno.EINVAL, "invalid")
+
+        def close(self):
+            closed.append(self.name)
+
+    monkeypatch.setattr(
+        _netboot.socket,
+        "socketpair",
+        lambda: (FakeSock("r", fail=False), FakeSock("w", fail=True)),
+    )
+    assert _netboot._open_wakeup_pair() == (None, None)
+    assert closed == ["r", "w"]
+
+
+def test_serve_loop_uses_msg_dontwait_and_closes_fds_before_shutdown_returns(
+    monkeypatch,
+):
+    from ptftplib import _netboot
+
+    server = make_server(scope="192.168.1.10-192.168.1.20")
+    srv_sock, cli_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    recv_flags = []
+    orig_recv = srv_sock.recv
+
+    class SpySocket:
+        def fileno(self):
+            return srv_sock.fileno()
+
+        def recv(self, size, flags=0):
+            recv_flags.append(flags)
+            if len(recv_flags) == 1:
+                # Simulate spurious selector readiness where non-blocking recv
+                # raises BlockingIOError instead of hanging.
+                raise BlockingIOError(errno.EAGAIN, "would block")
+            return orig_recv(size, flags)
+
+        def send(self, data):
+            return srv_sock.send(data)
+
+        def close(self):
+            srv_sock.close()
+
+    tracked_fds = []
+    real_open_wakeup_pair = _netboot._open_wakeup_pair
+
+    def tracking_wakeup_pair():
+        pair = real_open_wakeup_pair()
+        tracked_fds.extend(s for s in pair if s is not None)
+        return pair
+
+    monkeypatch.setattr(_netboot, "_open_wakeup_pair", tracking_wakeup_pair)
+
+    server.sock = SpySocket()
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        cli_sock.send(build_dhcp_request(op=1, options=_options(op=1, pxe=True)))
+        cli_sock.settimeout(2.0)
+        reply = cli_sock.recv(4096)
+        _dhcp, options, _ = _reply_options(reply)
+        assert options[53] == b"\x02"
+
+        if hasattr(socket, "MSG_DONTWAIT"):
+            assert recv_flags and all(f == socket.MSG_DONTWAIT for f in recv_flags)
+
+        server.shutdown()
+        # Wakeup sockets must already be closed when shutdown() returns.
+        assert tracked_fds
+        assert all(s.fileno() == -1 for s in tracked_fds)
+        thread.join(timeout=2.0)
+        assert not thread.is_alive()
+    finally:
+        server.close()
+        cli_sock.close()

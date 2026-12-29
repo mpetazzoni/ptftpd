@@ -1,5 +1,8 @@
+import errno
 import ipaddress
+import socket
 import struct
+import threading
 
 import pytest
 
@@ -25,24 +28,33 @@ def build_bootp_request(
     sname=b"",
     eth_src=None,
     eth_type=0x0800,
+    ip_version=4,
+    ip_frag=0,
     ip_proto=17,
+    ip_total_len=None,
     src_port=68,
     dst_port=67,
+    udp_len=None,
     cookie=0x63825363,
     options=b"",
+    bootp_op=1,
+    htype=1,
+    hlen=6,
+    ciaddr="0.0.0.0",
+    eth_padding=b"",
 ):
     if eth_src is None:
         eth_src = mac
     bootp = struct.pack(
         "!BBBBIHH4s4s4s4s16s64s128sL",
-        1,
-        1,
-        6,
+        bootp_op,
+        htype,
+        hlen,
         0,
         xid,
         0,
         0,
-        b"\x00" * 4,
+        ipaddress.IPv4Address(ciaddr).packed,
         b"\x00" * 4,
         b"\x00" * 4,
         b"\x00" * 4,
@@ -52,13 +64,25 @@ def build_bootp_request(
         cookie,
     )
     bootp += options
-    udp = struct.pack("!HHHH", src_port, dst_port, 8 + len(bootp), 0)
-    total = 20 + len(udp) + len(bootp)
+    actual_udp_len = 8 + len(bootp) if udp_len is None else udp_len
+    udp = struct.pack("!HHHH", src_port, dst_port, actual_udp_len, 0)
+    total = 20 + len(udp) + len(bootp) if ip_total_len is None else ip_total_len
+    ver_ihl = (ip_version << 4) | 5
     ip = struct.pack(
-        "!BBHHHBBH4s4s", 0x45, 0, total, 0, 0, 64, ip_proto, 0, b"\x00" * 4, b"\xff" * 4
+        "!BBHHHBBH4s4s",
+        ver_ihl,
+        0,
+        total,
+        0,
+        ip_frag,
+        64,
+        ip_proto,
+        0,
+        b"\x00" * 4,
+        b"\xff" * 4,
     )
     eth = struct.pack("!6s6sH", b"\xff" * 6, eth_src, eth_type)
-    return eth + ip + udp + bootp
+    return eth + ip + udp + bootp + eth_padding
 
 
 def make_server(**kwargs):
@@ -211,7 +235,7 @@ def test_encode_bootp_reply_long_bootfile_truncated():
     reply = server.encode_bootp_reply(request, "192.168.1.50")
     bootp = reply[14 + 20 + 8 :]
     bootfile = bootp[108:236]
-    assert bootfile == b"x" * 128
+    assert bootfile == b"x" * 127 + b"\x00"
 
 
 def test_handle_bootp_request_sends_reply_and_sname_filtering():
@@ -482,3 +506,180 @@ def test_expired_manual_allocation_is_pruned_on_request():
     for ip in ("192.168.1.3", "192.168.1.4", "192.168.1.5", "192.168.1.6"):
         assert server.ips_allocated[ip] == now + 100
     assert server.ips_allocated["192.168.1.2"] == server.leases["02:00:00:00:00:62"][1]
+
+
+def test_bootp_strict_headers_and_padding():
+    with pytest.raises(NotBootpPacketError):
+        BootpPacket(build_bootp_request(ip_version=6))
+    with pytest.raises(NotBootpPacketError):
+        BootpPacket(build_bootp_request(ip_frag=0x2000))
+    with pytest.raises(NotBootpPacketError):
+        BootpPacket(build_bootp_request(ip_frag=0x0001))
+    with pytest.raises(NotBootpPacketError):
+        BootpPacket(build_bootp_request(ip_total_len=24))
+    with pytest.raises(NotBootpPacketError):
+        BootpPacket(build_bootp_request(ip_total_len=9999))
+    with pytest.raises(NotBootpPacketError):
+        BootpPacket(build_bootp_request(udp_len=8 + 200))
+    with pytest.raises(NotBootpPacketError):
+        BootpPacket(build_bootp_request(udp_len=9999))
+    with pytest.raises(NotBootpPacketError):
+        BootpPacket(build_bootp_request(bootp_op=2))
+    with pytest.raises(NotBootpPacketError):
+        BootpPacket(build_bootp_request(htype=6))
+    with pytest.raises(NotBootpPacketError):
+        BootpPacket(build_bootp_request(hlen=4))
+
+    # Trailing Ethernet padding containing DHCP Option 53 must NOT be parsed.
+    pkt = BootpPacket(
+        build_bootp_request(options=b"", eth_padding=bytes([53, 1, 1, 255]))
+    )
+    assert pkt.unknown_options == []
+
+
+def test_bootp_ignores_dhcp_option_53():
+    dhcp_like = build_bootp_request(options=bytes([53, 1, 1, 255]))
+    with pytest.raises(UninterestingBootpPacket):
+        BootpPacket(dhcp_like)
+
+
+def test_bootp_preserves_and_echoes_ciaddr():
+    server = make_server()
+    pkt = BootpPacket(build_bootp_request(ciaddr="192.168.1.42"))
+    assert pkt.ciaddr == "192.168.1.42"
+    reply = server.encode_bootp_reply(pkt, "192.168.1.50")
+    bootp = reply[14 + 20 + 8 :]
+    assert bootp[12:16] == ipaddress.IPv4Address("192.168.1.42").packed
+    assert bootp[16:20] == ipaddress.IPv4Address("192.168.1.50").packed
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"netmask": "0.0.0.0"},
+        {"netmask": "255.0.255.0"},
+        {"netmask": "0.0.0.255"},
+        {"netmask": "0.0.0.1"},
+        {"mac": ""},
+        {"mac": "bad-mac"},
+        {"mac": "02:aa:bb:cc:dd:ee\n"},
+    ],
+)
+def test_bootp_server_init_rejects_invalid_netmask_and_mac(kwargs):
+    with pytest.raises(ValueError):
+        make_server(**kwargs)
+
+
+def test_bootp_server_init_rejects_long_bootfile_and_empty_ip():
+    with pytest.raises(ValueError):
+        BOOTPServer("eth0", "x" * 128, ip=SERVER_IP, netmask=NETMASK, mac=SERVER_MAC)
+    with pytest.raises(ValueError):
+        BOOTPServer(
+            "eth0",
+            "pxelinux.0",
+            ip="",
+            ip_config=(SERVER_IP, NETMASK, SERVER_MAC),
+        )
+
+
+def test_bootp_init_closes_socket_if_bind_fails(monkeypatch):
+    closed = {"flag": False}
+
+    class FakeRawSocket:
+        def bind(self, _addr):
+            raise OSError(errno.ENODEV, "No such device")
+
+        def close(self):
+            closed["flag"] = True
+
+    monkeypatch.setattr(bootpserver.sys, "platform", "linux")
+    monkeypatch.setattr(socket, "PF_PACKET", 17, raising=False)
+    monkeypatch.setattr(socket, "socket", lambda *_a, **_k: FakeRawSocket())
+
+    with pytest.raises(OSError):
+        make_server(create_socket=True)
+    assert closed["flag"] is True
+
+
+def test_bootp_serve_forever_transient_oserror_and_selector_shutdown():
+    server = make_server(ip="192.168.1.1", netmask="255.255.255.248")
+    valid = build_bootp_request(mac=b"\x02\x00\x00\x00\x00\x39")
+    events = [
+        OSError(errno.ENOBUFS, "No buffer space available"),
+        valid,
+        OSError(errno.EBADF, "Bad file descriptor"),
+    ]
+
+    class FlakySocket:
+        def __init__(self):
+            self.sent = []
+
+        def recv(self, _size):
+            item = events.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        def send(self, data):
+            self.sent.append(data)
+
+    sock = FlakySocket()
+    server.sock = sock
+    with pytest.raises(OSError) as excinfo:
+        server.serve_forever()
+    assert excinfo.value.errno == errno.EBADF
+    assert len(sock.sent) == 1
+
+    # Real socketpair shutdown/close without ResourceWarning.
+    server2 = make_server(ip="192.168.1.1", netmask="255.255.255.248")
+    srv_sock, cli_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    server2.sock = srv_sock
+    thread = threading.Thread(target=server2.serve_forever)
+    thread.start()
+    try:
+        cli_sock.send(build_bootp_request(xid=0x55AA1122))
+        cli_sock.settimeout(2.0)
+        reply = cli_sock.recv(4096)
+        assert struct.unpack("!I", reply[14 + 20 + 8 + 4 :][:4])[0] == 0x55AA1122
+        server2.shutdown()
+        thread.join(timeout=2.0)
+        assert not thread.is_alive()
+    finally:
+        server2.close()
+        cli_sock.close()
+    assert server2.sock is None
+
+
+def test_bootp_cli_parser_and_main_keyboard_interrupt(monkeypatch, capsys):
+    parser = bootpserver.build_arg_parser()
+    options = parser.parse_args(
+        ["-t", "192.168.1.2", "-g", "192.168.1.254", "-D", "eth0", "boot.img"]
+    )
+    assert options.iface == "eth0"
+    assert options.bootfile == "boot.img"
+    assert options.tftp_server == "192.168.1.2"
+    assert options.router == "192.168.1.254"
+    assert options.loglevel == 10
+
+    assert bootpserver.main([]) == 1
+    captured = capsys.readouterr()
+    assert "usage:" in captured.err.lower()
+    assert captured.out == ""
+
+    closed = {"flag": False}
+
+    class InterruptedServer:
+        def __init__(self, *a, **k):
+            pass
+
+        def serve_forever(self):
+            raise KeyboardInterrupt()
+
+        def close(self):
+            closed["flag"] = True
+
+    monkeypatch.setattr(bootpserver, "BOOTPServer", InterruptedServer)
+    before = list(bootpserver.l.handlers)
+    assert bootpserver.main(["eth0", "boot.img"]) == 130
+    assert closed["flag"] is True
+    assert bootpserver.l.handlers == before

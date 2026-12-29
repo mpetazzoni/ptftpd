@@ -36,7 +36,14 @@ CLI_HELP_CASES = [
     ("bootpd", ["--tftp-server", "--gateway"]),
     (
         "pxed",
-        ["--rfc1350", "--gateway", "--scope", "--accept-known-clients"],
+        [
+            "--rfc1350",
+            "--timeout",
+            "--stale-timeout",
+            "--gateway",
+            "--scope",
+            "--accept-known-clients",
+        ],
     ),
 ]
 
@@ -95,3 +102,14 @@ def test_ptftp_interactive_get_and_put(run_cli, tmp_path):
         assert server.uploads.get("upload.bin") == upload_content
         assert "hello.txt" in [r[1] for r in server.requests]
         assert "upload.bin" in [r[1] for r in server.requests]
+
+
+def test_cli_runner_falls_back_when_bin_dir_absent(monkeypatch, tmp_path):
+    import conftest as integration_conftest
+
+    monkeypatch.setattr(integration_conftest, "BIN_DIR", tmp_path / "missing-bin")
+    result = integration_conftest.run_cli_process("pxed", ["--help"], timeout=20)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "--timeout" in output
+    assert "--stale-timeout" in output

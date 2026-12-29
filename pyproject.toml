@@ -52,6 +52,7 @@ packages = ["ptftplib"]
 [tool.hatch.build.targets.sdist]
 include = [
   "/ptftplib",
+  "/bin",
   "/doc",
   "/tests",
   "/README.md",
