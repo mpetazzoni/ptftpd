@@ -567,6 +567,18 @@ class TFTPHelper:
         return None
 
     @staticmethod
+    def _parse_int_option(raw, min_val, max_val):
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None
+        if value < min_val:
+            return None
+        if max_val is not None and value > max_val:
+            return None
+        return value
+
+    @staticmethod
     def parse_options(opts):
         """
         Parse and validate the given options.
@@ -577,48 +589,33 @@ class TFTPHelper:
           The clean dictionary of options, or None if an option value is
           invalid (which is a negotiation failure).
         """
+        specs = (
+            (
+                TFTP_OPTION_BLKSIZE,
+                TFTP_BLKSIZE_MIN,
+                TFTP_BLKSIZE_MAX,
+                TFTP_DEFAULT_PACKET_SIZE,
+            ),
+            (TFTP_OPTION_TIMEOUT, TFTP_TIMEOUT_MIN, TFTP_TIMEOUT_MAX, None),
+            (TFTP_OPTION_TSIZE, 0, None, None),
+            (
+                TFTP_OPTION_WINDOWSIZE,
+                TFTP_WINDOWSIZE_MIN,
+                TFTP_WINDOWSIZE_MAX,
+                TFTP_DEFAULT_WINDOW_SIZE,
+            ),
+        )
 
         used = {}
-
-        if TFTP_OPTION_BLKSIZE in opts:
-            try:
-                blksize = int(opts[TFTP_OPTION_BLKSIZE])
-            except (TypeError, ValueError):
+        for name, min_val, max_val, default in specs:
+            if name not in opts:
+                if default is not None:
+                    used[name] = default
+                continue
+            value = TFTPHelper._parse_int_option(opts[name], min_val, max_val)
+            if value is None:
                 return None
-            if not TFTP_BLKSIZE_MIN <= blksize <= TFTP_BLKSIZE_MAX:
-                return None
-            used[TFTP_OPTION_BLKSIZE] = blksize
-        else:
-            used[TFTP_OPTION_BLKSIZE] = TFTP_DEFAULT_PACKET_SIZE
-
-        if TFTP_OPTION_TIMEOUT in opts:
-            try:
-                timeout = int(opts[TFTP_OPTION_TIMEOUT])
-            except (TypeError, ValueError):
-                return None
-            if not TFTP_TIMEOUT_MIN <= timeout <= TFTP_TIMEOUT_MAX:
-                return None
-            used[TFTP_OPTION_TIMEOUT] = timeout
-
-        if TFTP_OPTION_TSIZE in opts:
-            try:
-                tsize = int(opts[TFTP_OPTION_TSIZE])
-            except (TypeError, ValueError):
-                return None
-            if tsize < 0:
-                return None
-            used[TFTP_OPTION_TSIZE] = tsize
-
-        if TFTP_OPTION_WINDOWSIZE in opts:
-            try:
-                windowsize = int(opts[TFTP_OPTION_WINDOWSIZE])
-            except (TypeError, ValueError):
-                return None
-            if not TFTP_WINDOWSIZE_MIN <= windowsize <= TFTP_WINDOWSIZE_MAX:
-                return None
-            used[TFTP_OPTION_WINDOWSIZE] = windowsize
-        else:
-            used[TFTP_OPTION_WINDOWSIZE] = TFTP_DEFAULT_WINDOW_SIZE
+            used[name] = value
 
         return used
 
