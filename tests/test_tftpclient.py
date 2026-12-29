@@ -1,5 +1,6 @@
 """Tests for the TFTP client, CLI and dropped/duplicated packet recovery."""
 
+import errno
 import io
 import os
 import select
@@ -9,9 +10,9 @@ import time
 
 import pytest
 
-from ptftplib import proto, tftpclient
+from ptftplib import notify, proto, state, tftpclient
 from ptftplib.proto import TFTPHelper
-from ptftplib.tftpclient import TFTPClient, TransferBytes
+from ptftplib.tftpclient import TFTPClient, TFTPTransferError, TransferBytes
 
 
 class UDPProxy:
@@ -632,6 +633,7 @@ def test_client_cli_legacy_get_put_and_argparse(server, tmp_path, monkeypatch, c
     assert tftpclient.main(["-t", "nan"]) == 2
     assert tftpclient.main(["-t", "inf"]) == 2
     assert tftpclient.main(["-b", "1"]) == 2
+    assert tftpclient.main(["-w", str(proto.TFTP_WINDOWSIZE_CAP + 1)]) == 2
     assert tftpclient.main(["-w", "70000"]) == 2
     assert tftpclient.main(["-p", "notanumber"]) == 2
 
@@ -756,9 +758,11 @@ def test_client_clamps_requested_oack_timeout_and_keeps_dally_bounded(
         assert fake.response is not None
         assert TFTPHelper.get_opcode(fake.response) == proto.OP_ACK
         assert TFTPHelper.parseACK(fake.response[2:]) == 0
-        assert client.timeout == pytest.approx(expected_timeout)
+        # Client default timeout must NOT be permanently mutated by OACK.
+        assert client.timeout == pytest.approx(0.5)
         assert client.dally_timeout == pytest.approx(expected_dally)
         assert client.negotiated_opts[proto.TFTP_OPTION_TIMEOUT] == expected_timeout
+        assert client.PTFTP_STATE.opts[proto.TFTP_OPTION_TIMEOUT] == expected_timeout
     # The fake server intentionally aborts after accepting the OACK.
     assert not data.success
 
@@ -978,3 +982,564 @@ def test_memory_api_zero_extra_copies_and_buffer_types(server):
         res_col = client.get_file("mem.bin", fileobj=collector)
         assert res_col.success
         assert b"".join(collector.parts) == payload
+
+
+def test_client_duplicate_and_late_oack_handling():
+    # 1) RRQ: duplicate OACK before DATA(1) re-sends ACK(0) without bumping
+    # progress_seq; late OACK after DATA(1) is ignored without corrupting state.
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(2.0)
+    port = sock.getsockname()[1]
+    seen_acks = []
+
+    def rrq_server():
+        _req, addr = sock.recvfrom(65535)
+        oack = TFTPHelper.createOACK({proto.TFTP_OPTION_BLKSIZE: 8})
+        sock.sendto(oack, addr)
+        ack0_a, _ = sock.recvfrom(65535)
+        seen_acks.append(TFTPHelper.parseACK(ack0_a[2:]))
+        # Send duplicate OACK before DATA(1).
+        sock.sendto(oack, addr)
+        ack0_b, _ = sock.recvfrom(65535)
+        seen_acks.append(TFTPHelper.parseACK(ack0_b[2:]))
+        # Send block 1, get ACK(1).
+        sock.sendto(TFTPHelper.createDATA(1, b"01234567"), addr)
+        ack1, _ = sock.recvfrom(65535)
+        seen_acks.append(TFTPHelper.parseACK(ack1[2:]))
+        # Send a late duplicate OACK mid-transfer (must be ignored!).
+        sock.sendto(oack, addr)
+        # Send block 2 (final), get ACK(2).
+        sock.sendto(TFTPHelper.createDATA(2, b"89"), addr)
+        ack2, _ = sock.recvfrom(65535)
+        seen_acks.append(TFTPHelper.parseACK(ack2[2:]))
+
+    t = threading.Thread(target=rrq_server, daemon=True)
+    t.start()
+    try:
+        with TFTPClient(
+            ("127.0.0.1", port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_WINDOWSIZE: 1},
+            timeout=0.5,
+        ) as client:
+            data = client.get_to_memory("dup-oack.bin")
+            assert client.PTFTP_STATE.progress_seq == 3  # 1 OACK + 2 DATA blocks
+    finally:
+        t.join(timeout=2)
+        sock.close()
+    assert data == b"0123456789" and data.success
+    assert seen_acks == [0, 0, 1, 2]
+
+    # 2) WRQ: duplicate/late OACK after DATA(1) is sent must NOT reset state or
+    # resend block 1.
+    wsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    wsock.bind(("127.0.0.1", 0))
+    wsock.settimeout(2.0)
+    wport = wsock.getsockname()[1]
+    received_blocks = []
+
+    def wrq_server():
+        _req, addr = wsock.recvfrom(65535)
+        oack = TFTPHelper.createOACK(
+            {proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_WINDOWSIZE: 1}
+        )
+        wsock.sendto(oack, addr)
+        d1, _ = wsock.recvfrom(65535)
+        received_blocks.append(TFTPHelper.parseDATA(d1[2:]))
+        # Send a duplicate OACK after client already started sending.
+        wsock.sendto(oack, addr)
+        # Acknowledge block 1; client must send block 2 next (not block 1 again).
+        wsock.sendto(TFTPHelper.createACK(1), addr)
+        d2, _ = wsock.recvfrom(65535)
+        received_blocks.append(TFTPHelper.parseDATA(d2[2:]))
+        wsock.sendto(TFTPHelper.createACK(2), addr)
+
+    t2 = threading.Thread(target=wrq_server, daemon=True)
+    t2.start()
+    try:
+        with TFTPClient(
+            ("127.0.0.1", wport),
+            opts={proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_WINDOWSIZE: 1},
+            timeout=0.5,
+        ) as client:
+            res = client.put_from_memory(b"abcdefghXY", "dup-oack-up.bin")
+    finally:
+        t2.join(timeout=2)
+        wsock.close()
+    assert res.success
+    assert received_blocks == [(1, b"abcdefgh"), (2, b"XY")]
+
+
+def test_client_clamps_requested_windowsize_and_rejects_inflated_oack():
+    # _request_opts clamps oversized windowsize to TFTP_WINDOWSIZE_CAP.
+    c = TFTPClient(
+        ("127.0.0.1", 69),
+        opts={proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_WINDOWSIZE: 65535},
+    )
+    req_opts = c._request_opts(proto.OP_RRQ)
+    assert req_opts[proto.TFTP_OPTION_WINDOWSIZE] == proto.TFTP_WINDOWSIZE_CAP
+
+    # Server returning blksize > requested is rejected with ERROR_OPTION_NEGOCIATION.
+    with (
+        FakeOACKServer({proto.TFTP_OPTION_BLKSIZE: "512"}) as fake,
+        TFTPClient(
+            ("127.0.0.1", fake.port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 64},
+            timeout=0.5,
+        ) as client,
+    ):
+        data = client.get_to_memory("x")
+    assert not data.success
+    assert data.error_code == proto.ERROR_OPTION_NEGOCIATION
+    assert TFTPHelper.get_opcode(fake.response) == proto.OP_ERROR
+    assert TFTPHelper.parseERROR(fake.response[2:])[0] == proto.ERROR_OPTION_NEGOCIATION
+
+    # Server returning windowsize > requested is rejected.
+    with (
+        FakeOACKServer({proto.TFTP_OPTION_WINDOWSIZE: "8"}) as fake,
+        TFTPClient(
+            ("127.0.0.1", fake.port),
+            opts={proto.TFTP_OPTION_WINDOWSIZE: 4},
+            timeout=0.5,
+        ) as client,
+    ):
+        data = client.get_to_memory("x")
+    assert not data.success
+    assert data.error_code == proto.ERROR_OPTION_NEGOCIATION
+    assert TFTPHelper.get_opcode(fake.response) == proto.OP_ERROR
+
+    # Direct serveOACK call with windowsize > TFTP_WINDOWSIZE_CAP is rejected
+    # even if _requested_opts was poked above cap.
+    st = state.TFTPState(("127.0.0.1", 69), proto.OP_RRQ, "", "x", "octet")
+    c.PTFTP_STATE = st
+    c._requested_opts = {proto.TFTP_OPTION_WINDOWSIZE: 128}
+    err_pkt = c.serveOACK(
+        proto.OP_OACK, TFTPHelper.createOACK({proto.TFTP_OPTION_WINDOWSIZE: 128})[2:]
+    )
+    assert TFTPHelper.get_opcode(err_pkt) == proto.OP_ERROR
+    assert TFTPHelper.parseERROR(err_pkt[2:])[0] == proto.ERROR_OPTION_NEGOCIATION
+    assert c.error_code == proto.ERROR_OPTION_NEGOCIATION
+
+    # Server omitting blksize when client requested blksize=8 is valid (uses 512).
+    with (
+        FakeOACKServer(
+            {proto.TFTP_OPTION_TSIZE: "2"},
+            send_data=TFTPHelper.createDATA(1, b"ok"),
+        ) as fake,
+        TFTPClient(
+            ("127.0.0.1", fake.port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 8},
+            timeout=0.5,
+        ) as client,
+    ):
+        data = client.get_to_memory("x")
+    assert data == b"ok" and data.success
+
+
+def test_client_oack_timeout_scoping_and_deadline_recomputation():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(3.0)
+    port = sock.getsockname()[1]
+
+    def slow_server():
+        # First transfer: negotiate timeout=2, then pause 0.25s (> default 0.1s)
+        # before sending DATA(1).
+        _req, addr = sock.recvfrom(65535)
+        sock.sendto(
+            TFTPHelper.createOACK(
+                {proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_TIMEOUT: 2}
+            ),
+            addr,
+        )
+        ack0, _ = sock.recvfrom(65535)
+        assert TFTPHelper.parseACK(ack0[2:]) == 0
+        time.sleep(0.25)
+        sock.sendto(TFTPHelper.createDATA(1, b"slow!"), addr)
+        ack1, _ = sock.recvfrom(65535)
+        assert TFTPHelper.parseACK(ack1[2:]) == 1
+
+        # Second transfer: never answer, so client must time out at its original
+        # 0.1s timeout rather than leaking 2.0s.
+        _req2, _addr2 = sock.recvfrom(65535)
+
+    t = threading.Thread(target=slow_server, daemon=True)
+    t.start()
+    try:
+        with TFTPClient(
+            ("127.0.0.1", port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_TIMEOUT: 2},
+            timeout=0.1,
+            retries=0,
+            dally_timeout=0,
+        ) as client:
+            first = client.get_to_memory("first.bin")
+            assert first == b"slow!" and first.success
+            assert client.timeout == pytest.approx(0.1)
+
+            started = time.monotonic()
+            second = client.get_to_memory("second.bin")
+            elapsed = time.monotonic() - started
+            assert not second.success
+            assert elapsed < 0.6
+    finally:
+        t.join(timeout=3)
+        sock.close()
+
+
+def test_client_notification_callbacks_fire(server):
+    srv, root = server
+    (root / "ok.bin").write_bytes(b"notify-me")
+    events = []
+
+    def rec(kind):
+        return lambda **kw: events.append((kind, kw["file"]))
+
+    callbacks = {
+        notify.TRANSFER_STARTED: rec("started"),
+        notify.TRANSFER_COMPLETED: rec("completed"),
+        notify.TRANSFER_FAILED: rec("failed"),
+    }
+
+    # Test without explicit connect() too, ensuring handler installs before start.
+    c = TFTPClient(
+        ("127.0.0.1", srv.port),
+        timeout=0.5,
+        notification_callbacks=callbacks,
+    )
+    try:
+        res_ok = c.get_to_memory("ok.bin")
+        assert res_ok == b"notify-me" and res_ok.success
+
+        res_miss = c.get_to_memory("missing.bin")
+        assert not res_miss.success
+
+        res_put = c.put_from_memory(b"up", "up.bin")
+        assert res_put.success
+
+        res_put_fail = c.put_from_memory(b"dup", "up.bin")
+        assert not res_put_fail.success
+    finally:
+        c.close()
+
+    assert events == [
+        ("started", "ok.bin"),
+        ("completed", "ok.bin"),
+        ("started", "missing.bin"),
+        ("failed", "missing.bin"),
+        ("started", "up.bin"),
+        ("completed", "up.bin"),
+        ("started", "up.bin"),
+        ("failed", "up.bin"),
+    ]
+
+
+def test_client_retransmit_not_starved_by_wrong_tid_and_tid_latching():
+    # Real server drops the first RRQ, answers the second RRQ from a new TID,
+    # while a spoiler socket blasts packets from a wrong port AND sends a
+    # truncated 1-byte packet before the real server responds.
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.settimeout(2.0)
+    srv_port = srv_sock.getsockname()[1]
+
+    tid_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    tid_sock.bind(("127.0.0.1", 0))
+    tid_sock.settimeout(2.0)
+
+    spoiler = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    spoiler.bind(("127.0.0.1", 0))
+    stop_spoiler = threading.Event()
+    client_addr_box = {}
+
+    def run_server():
+        # Receive first RRQ and intentionally drop it, while spawning spoiler.
+        _req1, client_addr = srv_sock.recvfrom(65535)
+        client_addr_box["addr"] = client_addr
+        # Send malformed 1-byte packet from spoiler BEFORE real server responds
+        # (must NOT latch TID to spoiler!).
+        spoiler.sendto(b"\x00", client_addr)
+        # Keep blasting stray packets faster than client timeout (0.08s) to
+        # prove retransmissions are not starved.
+        end = time.monotonic() + 0.12
+        while time.monotonic() < end and not stop_spoiler.is_set():
+            spoiler.sendto(b"\x00", client_addr)
+            time.sleep(0.005)
+        # Receive retransmitted RRQ and reply from tid_sock.
+        _req2, client_addr2 = srv_sock.recvfrom(65535)
+        tid_sock.sendto(TFTPHelper.createDATA(1, b"survived"), client_addr2)
+        ack, _ = tid_sock.recvfrom(65535)
+        assert TFTPHelper.parseACK(ack[2:]) == 1
+
+    t = threading.Thread(target=run_server, daemon=True)
+    t.start()
+    try:
+        with TFTPClient(
+            ("127.0.0.1", srv_port),
+            timeout=0.08,
+            retries=10,
+            rfc1350=True,
+        ) as client:
+            data = client.get_to_memory("file.bin")
+    finally:
+        stop_spoiler.set()
+        t.join(timeout=2)
+        srv_sock.close()
+        tid_sock.close()
+        spoiler.close()
+
+    assert data == b"survived" and data.success
+
+
+def test_client_error_code_vs_os_errno_and_failed_upload_bytes(server, tmp_path):
+    srv, root = server
+    (root / "exists.bin").write_bytes(b"already here")
+
+    with TFTPClient(("127.0.0.1", srv.port), timeout=0.5) as client:
+        # Local OS error on missing local file: error_code is None, os_errno set.
+        res_local = client.put_file(str(tmp_path / "no-such-file.bin"), "x.bin")
+        assert not res_local.success
+        assert res_local.error_code is None
+        assert res_local.os_errno == errno.ENOENT
+
+        # TFTP protocol error on failed upload: error_code set, os_errno None,
+        # bytes_transferred == 0 (NOT local payload size).
+        res_proto = client.put_from_memory(b"A" * 100, "exists.bin")
+        assert not res_proto.success
+        assert res_proto.error_code == proto.ERROR_FILE_ALREADY_EXISTS
+        assert res_proto.os_errno is None
+        assert res_proto.bytes_transferred == 0
+
+        with pytest.raises(TFTPTransferError) as excinfo:
+            client.put_from_memory(b"A" * 100, "exists.bin", raise_on_error=True)
+        assert excinfo.value.error_code == proto.ERROR_FILE_ALREADY_EXISTS
+        assert excinfo.value.os_errno is None
+
+    # Upload aborted mid-way reports actual acknowledged payload bytes.
+    abort_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    abort_sock.bind(("127.0.0.1", 0))
+    abort_sock.settimeout(2.0)
+    abort_port = abort_sock.getsockname()[1]
+
+    def abort_after_block1():
+        _req, addr = abort_sock.recvfrom(65535)
+        abort_sock.sendto(
+            TFTPHelper.createOACK(
+                {proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_WINDOWSIZE: 1}
+            ),
+            addr,
+        )
+        _d1, _ = abort_sock.recvfrom(65535)
+        abort_sock.sendto(TFTPHelper.createACK(1), addr)
+        _d2, _ = abort_sock.recvfrom(65535)
+        abort_sock.sendto(TFTPHelper.createERROR(proto.ERROR_DISK_FULL), addr)
+
+    t = threading.Thread(target=abort_after_block1, daemon=True)
+    t.start()
+    try:
+        with TFTPClient(
+            ("127.0.0.1", abort_port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_WINDOWSIZE: 1},
+            timeout=0.5,
+        ) as client:
+            res_partial = client.put_from_memory(b"0123456789abcdef", "part.bin")
+    finally:
+        t.join(timeout=2)
+        abort_sock.close()
+    assert not res_partial.success
+    assert res_partial.error_code == proto.ERROR_DISK_FULL
+    assert res_partial.bytes_transferred == 8
+
+
+def test_client_netascii_wrq_omits_tsize():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(2.0)
+    port = sock.getsockname()[1]
+    seen_req = {}
+
+    def capture_wrq():
+        req, addr = sock.recvfrom(65535)
+        seen_req["pkt"] = req
+        sock.sendto(TFTPHelper.createOACK({proto.TFTP_OPTION_BLKSIZE: 16}), addr)
+        d1, _ = sock.recvfrom(65535)
+        num, _ = TFTPHelper.parseDATA(d1[2:])
+        sock.sendto(TFTPHelper.createACK(num), addr)
+
+    t = threading.Thread(target=capture_wrq, daemon=True)
+    t.start()
+    try:
+        with TFTPClient(
+            ("127.0.0.1", port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 16, proto.TFTP_OPTION_WINDOWSIZE: 1},
+            mode="netascii",
+            timeout=0.5,
+        ) as client:
+            res = client.put_from_memory(b"hello\nworld\n", "na.txt")
+    finally:
+        t.join(timeout=2)
+        sock.close()
+    assert res.success
+    _fn, mode, opts = TFTPHelper.parseWRQ(seen_req["pkt"][2:])
+    assert mode == "netascii"
+    assert proto.TFTP_OPTION_TSIZE not in opts
+
+
+def test_client_low_correctness_guards(server, tmp_path, monkeypatch, capsys):
+    srv, root = server
+    (root / "file.bin").write_bytes(b"hello world")
+
+    # __init__ validates timeout, dally_timeout, retries, mode.
+    for bad in (
+        {"timeout": 0},
+        {"timeout": -1},
+        {"timeout": float("nan")},
+        {"dally_timeout": -0.5},
+        {"dally_timeout": float("inf")},
+        {"retries": -1},
+        {"mode": "mail"},
+    ):
+        with pytest.raises(ValueError):
+            TFTPClient(("127.0.0.1", srv.port), **bad)
+
+    with TFTPClient(("127.0.0.1", srv.port), timeout=0.5) as client:
+        # get_file(overwrite=False) refuses to overwrite a dangling symlink.
+        dangling = tmp_path / "dangling-dest"
+        dangling.symlink_to(tmp_path / "nonexistent-target")
+        res_dang = client.get_file("file.bin", str(dangling), overwrite=False)
+        assert not res_dang.success
+        assert dangling.is_symlink()
+
+        # put_file preserves caller seekable fileobj tell() position.
+        buf = io.BytesIO(b"PREFIXpayload-tail")
+        buf.seek(6)
+        res_pos = client.put_file(fileobj=buf, remote_filename="sliced.bin")
+        assert res_pos.success
+        assert not buf.closed
+        assert (root / "sliced.bin").read_bytes() == b"payload-tail"
+
+        # put_file closes temporary BytesIO wrapper for non-seekable fileobj
+        # without closing caller's object.
+        class NonSeekable:
+            def __init__(self, data):
+                self._data = data
+                self._done = False
+                self.closed = False
+
+            def read(self, _n=-1):
+                if self._done:
+                    return b""
+                self._done = True
+                return self._data
+
+            def close(self):
+                self.closed = True
+
+        ns = NonSeekable(b"nonseek-up")
+        res_ns = client.put_file(fileobj=ns, remote_filename="nonseek.bin")
+        assert res_ns.success
+        assert not ns.closed
+        assert (root / "nonseek.bin").read_bytes() == b"nonseek-up"
+
+        # _cli_get rejects unknown flags.
+        assert client._cli_get(["-x", "file.bin"]) is False
+
+        # Interactive blksize / windowsize reject out-of-range values.
+        before_b = client.opts[proto.TFTP_OPTION_BLKSIZE]
+        client.blksize(["4"])
+        assert client.opts[proto.TFTP_OPTION_BLKSIZE] == before_b
+        before_w = client.opts[proto.TFTP_OPTION_WINDOWSIZE]
+        client.windowsize(["0"])
+        client.windowsize(["999"])
+        assert client.opts[proto.TFTP_OPTION_WINDOWSIZE] == before_w
+
+        # _process_packet ignores 0-byte and 1-byte datagrams uniformly and sets
+        # peer_state.state/error on illegal opcodes.
+        st = state.TFTPState(("127.0.0.1", srv.port), proto.OP_RRQ, "", "f", "octet")
+        assert client._process_packet(st, b"") is None
+        assert client._process_packet(st, b"\x00") is None
+        assert st.state is None
+        err_out = client._process_packet(st, b"\x00\x99")
+        assert st.state == state.STATE_ERROR
+        assert st.error == proto.ERROR_ILLEGAL_OP
+        assert TFTPHelper.get_opcode(err_out[0]) == proto.OP_ERROR
+
+    # main() returns 130 cleanly on KeyboardInterrupt.
+    class InterruptClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(tftpclient, "TFTPClient", InterruptClient)
+    assert tftpclient.main(["-h", "127.0.0.1"]) == 130
+    capsys.readouterr()
+
+
+def test_client_wrq_start_sending_read_error_aborts_promptly():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(2.0)
+    port = sock.getsockname()[1]
+    received_after_oack = []
+
+    def wrq_server():
+        _req, addr = sock.recvfrom(65535)
+        sock.sendto(TFTPHelper.createOACK({proto.TFTP_OPTION_BLKSIZE: 8}), addr)
+        pkt, _ = sock.recvfrom(65535)
+        received_after_oack.append(pkt)
+
+    class FailingReadFile:
+        def tell(self):
+            return 0
+
+        def seek(self, offset, whence=0):
+            return 16 if whence == os.SEEK_END else 0
+
+        def read(self, _n=-1):
+            raise OSError(errno.EIO, "simulated read error")
+
+    t = threading.Thread(target=wrq_server, daemon=True)
+    t.start()
+    try:
+        with TFTPClient(
+            ("127.0.0.1", port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_WINDOWSIZE: 1},
+            timeout=2.0,
+            retries=5,
+        ) as client:
+            started = time.monotonic()
+            res = client.put_file(
+                fileobj=FailingReadFile(), remote_filename="broken-up.bin"
+            )
+            elapsed = time.monotonic() - started
+    finally:
+        t.join(timeout=2)
+        sock.close()
+
+    assert not res.success
+    assert res.error_code == proto.ERROR_UNDEF
+    assert elapsed < 0.5
+    assert received_after_oack
+    assert TFTPHelper.get_opcode(received_after_oack[0]) == proto.OP_ERROR
+    assert TFTPHelper.parseERROR(received_after_oack[0][2:])[0] == proto.ERROR_UNDEF
+
+
+def test_client_zero_retries_reports_connection_timed_out():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    try:
+        with TFTPClient(
+            ("127.0.0.1", port),
+            timeout=0.05,
+            retries=0,
+            dally_timeout=0,
+        ) as client:
+            res = client.get_to_memory("silent.bin")
+    finally:
+        sock.close()
+
+    assert not res.success
+    assert res.error == "Connection timed out."
