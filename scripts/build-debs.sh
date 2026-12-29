@@ -28,12 +28,45 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
-OUTPUT_DIR="${1:-${DEB_OUTPUT_DIR:-${TMPDIR:-/tmp}/ptftpd-debs}}"
-mkdir -p "${OUTPUT_DIR}"
-OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
+resolve_path() {
+    local orig="$1"
+    local target="$1"
+    local suffix=""
+    while [ ! -d "${target}" ]; do
+        local base
+        base="$(basename -- "${target}")"
+        local parent
+        parent="$(dirname -- "${target}")"
+        if [ "${parent}" = "${target}" ]; then
+            break
+        fi
+        if [ "${base}" = ".." ]; then
+            echo "Error: OUTPUT_DIR cannot traverse '..' through a non-existent directory: ${orig}" >&2
+            return 1
+        fi
+        if [ "${base}" != "." ] && [ "${base}" != "/" ]; then
+            suffix="/${base}${suffix}"
+        fi
+        target="${parent}"
+    done
+    local resolved
+    resolved="$(cd -- "${target}" && pwd -P)"
+    local result="${resolved%/}${suffix}"
+    printf '%s\n' "${result:-/}"
+}
+
+OUTPUT_DIR="$(resolve_path "${1:-${DEB_OUTPUT_DIR:-${TMPDIR:-/tmp}/ptftpd-debs}}")"
+case "${OUTPUT_DIR}" in
+    "${REPO_ROOT}"|"${REPO_ROOT}"/*)
+        echo "Error: OUTPUT_DIR (${OUTPUT_DIR}) must be outside the repository (${REPO_ROOT})." >&2
+        exit 1
+        ;;
+esac
+mkdir -p -- "${OUTPUT_DIR}"
+OUTPUT_DIR="$(cd -- "${OUTPUT_DIR}" && pwd -P)"
 
 BUILD_IMAGE="${BUILD_IMAGE:-debian:trixie}"
 SMOKE_IMAGES="${SMOKE_IMAGES-debian:trixie ubuntu:noble ubuntu:resolute debian:bookworm}"
@@ -49,12 +82,19 @@ fi
 
 CONTAINERS=()
 cleanup() {
+    if [ "${#CONTAINERS[@]}" -eq 0 ]; then
+        return 0
+    fi
+    local to_remove=("${CONTAINERS[@]}")
+    CONTAINERS=()
     local cid
-    for cid in "${CONTAINERS[@]:-}"; do
+    for cid in "${to_remove[@]}"; do
         [ -n "${cid}" ] && docker rm -f "${cid}" >/dev/null 2>&1 || true
     done
 }
 trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 stream_source_tar() {
     COPYFILE_DISABLE=1 tar -C "${REPO_ROOT}" \

@@ -17,6 +17,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check Debian changelog version
+        run: |
+          python3 -c '
+          import re
+          from pathlib import Path
+          from ptftplib.version import version
+          first = Path("debian/changelog").read_text(encoding="utf-8").splitlines()[0]
+          match = re.match(r"^ptftpd \(([^-]+)-[^)]+\) ", first)
+          assert match, f"Cannot parse debian/changelog header: {first!r}"
+          assert match.group(1) == version, (
+              f"debian/changelog upstream version {match.group(1)!r} != ptftplib version {version!r}"
+          )
+          '
       - name: Build and smoke-test .deb packages
         run: bash scripts/build-debs.sh "${RUNNER_TEMP}/debs"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
