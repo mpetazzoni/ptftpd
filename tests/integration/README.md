@@ -49,3 +49,22 @@ Coverage (veth server side `10.23.45.1/24`, tests skip without `ip`, root or
 - `bootpd`: BOOTPREPLY fields, IP/UDP checksums and same-MAC address reuse.
 - `pxed`: DHCP gives the bootfile/TFTP server, then a port-69 TFTP RRQ fetches
   and verifies the file.
+
+## Loopback throughput benchmarks
+
+`bench_tftp.py` is intentionally named without a `test_` prefix so default
+`pytest` runs stay fast and unaffected. It spawns `TFTPServer` in a separate
+process, verifies SHA-256 digests, byte lengths, and negotiated options on
+every run, and measures RRQ/WRQ throughput across default, memory, option,
+netascii, and 16-client concurrent scenarios:
+
+```console
+$ uv run --frozen python tests/integration/bench_tftp.py
+$ uv run --frozen python tests/integration/bench_tftp.py \
+    --size-mib 16 --runs 3 \
+    --json-out benchmark.json --markdown-out benchmark.md
+```
+
+In CI (`.github/workflows/integration.yml`), the `benchmark` job runs this
+script, appends the Markdown table to `$GITHUB_STEP_SUMMARY`, and uploads
+`benchmark.json` and `benchmark.md` as the `tftp-benchmarks` artifact.

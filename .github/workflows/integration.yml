@@ -19,3 +19,28 @@ jobs:
           persist-credentials: false
       - name: Run container integration tests
         run: bash tests/integration/run_container_tests.sh
+
+  benchmark:
+    name: TFTP loopback benchmarks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.15"
+          enable-cache: true
+      - name: Run TFTP loopback benchmarks
+        run: |
+          uv run --frozen python tests/integration/bench_tftp.py \
+            --json-out "${RUNNER_TEMP}/benchmarks/benchmark.json" \
+            --markdown-out "${RUNNER_TEMP}/benchmarks/benchmark.md"
+          cat "${RUNNER_TEMP}/benchmarks/benchmark.md" >> "${GITHUB_STEP_SUMMARY}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tftp-benchmarks
+          path: ${{ runner.temp }}/benchmarks/*
+          if-no-files-found: error
