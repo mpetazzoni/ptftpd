@@ -444,8 +444,7 @@ class TFTPClient:
             return False
         return True
 
-    def _receive_transfer_packet(self, recv_fn, peer_state, wait):
-        self.sock.settimeout(wait)
+    def _receive_transfer_packet(self, recv_fn, peer_state):
         try:
             request, addr = recv_fn()
             return request, addr, False
@@ -454,6 +453,49 @@ class TFTPClient:
         except OSError as exc:
             self._fail_os_error(peer_state, exc)
             return None, None, True
+
+    def _update_sock_timeout(self, wait, last_sock_timeout):
+        if (
+            last_sock_timeout is None
+            or abs(wait - last_sock_timeout) > 0.005
+            or (wait < last_sock_timeout and wait <= 0.05)
+        ):
+            self.sock.settimeout(wait)
+            return wait
+        return last_sock_timeout
+
+    def _prepare_transfer_wait(
+        self,
+        peer_state,
+        peer_ip,
+        peer_port,
+        effective_timeout,
+        next_retransmit,
+        deadline,
+        last_sock_timeout,
+    ):
+        while True:
+            now = time.monotonic()
+            timer_action = self._check_transfer_timers(
+                peer_state, peer_ip, peer_port, now, next_retransmit, deadline
+            )
+            if timer_action == "stop":
+                return False, next_retransmit, last_sock_timeout
+            if timer_action == "retransmitted":
+                next_retransmit = time.monotonic() + effective_timeout
+                continue
+            wait = max(0.001, min(next_retransmit, deadline) - now)
+            last_sock_timeout = self._update_sock_timeout(wait, last_sock_timeout)
+            return True, next_retransmit, last_sock_timeout
+
+    def _refresh_transfer_timeout(
+        self, peer_state, effective_timeout, stall_budget, last_sock_timeout
+    ):
+        new_timeout = peer_state.get_timeout(self.timeout)
+        if new_timeout == effective_timeout:
+            return effective_timeout, stall_budget, last_sock_timeout
+        self.sock.settimeout(new_timeout)
+        return new_timeout, new_timeout * max(1, self.retries + 1), new_timeout
 
     def _handle_incoming_packet(self, peer_state, peer_ip, request, addr):
         try:
@@ -508,55 +550,75 @@ class TFTPClient:
         return None
 
     def _transfer_loop(self, peer_state, peer_ip, peer_port):
+        monotonic = time.monotonic
         effective_timeout = self.timeout
         stall_budget = effective_timeout * max(1, self.retries + 1)
-        now = time.monotonic()
+        now = monotonic()
         deadline = now + stall_budget
         next_retransmit = now + effective_timeout
+        # _run_transfer() already set the socket timeout to self.timeout.
+        last_sock_timeout = effective_timeout
+        opts_obj = peer_state.opts
         recv_fn = getattr(self.sock, "recvfrom_view", self.sock.recvfrom)
+        needs_timer_check = False
 
         while not peer_state.done:
-            now = time.monotonic()
-            timer_action = self._check_transfer_timers(
-                peer_state, peer_ip, peer_port, now, next_retransmit, deadline
-            )
-            if timer_action == "stop":
-                break
-            if timer_action == "retransmitted":
-                next_retransmit = time.monotonic() + effective_timeout
-                continue
+            if needs_timer_check:
+                ok, next_retransmit, last_sock_timeout = self._prepare_transfer_wait(
+                    peer_state,
+                    peer_ip,
+                    peer_port,
+                    effective_timeout,
+                    next_retransmit,
+                    deadline,
+                    last_sock_timeout,
+                )
+                if not ok:
+                    break
 
-            wait = max(0.001, min(next_retransmit, deadline) - now)
-            request, addr, failed = self._receive_transfer_packet(
-                recv_fn, peer_state, wait
-            )
+            request, addr, failed = self._receive_transfer_packet(recv_fn, peer_state)
             if failed:
                 break
             if request is None:
+                needs_timer_check = True
                 continue
 
             response, progressed = self._handle_incoming_packet(
                 peer_state, peer_ip, request, addr
             )
-            new_timeout = peer_state.get_timeout(self.timeout)
-            if new_timeout != effective_timeout:
-                effective_timeout = new_timeout
-                stall_budget = effective_timeout * max(1, self.retries + 1)
+            if peer_state.opts is not opts_obj:
+                opts_obj = peer_state.opts
+                effective_timeout, stall_budget, last_sock_timeout = (
+                    self._refresh_transfer_timeout(
+                        peer_state, effective_timeout, stall_budget, last_sock_timeout
+                    )
+                )
 
             if progressed:
                 # Only real in-window progress resets retries and the stall
                 # deadline; duplicate or future packets must not keep the
                 # transfer alive forever.
                 self._retries_used = 0
-                now = time.monotonic()
+                now = monotonic()
                 deadline = now + stall_budget
                 next_retransmit = now + effective_timeout
+                needs_timer_check = False
+                if last_sock_timeout != effective_timeout:
+                    self.sock.settimeout(effective_timeout)
+                    last_sock_timeout = effective_timeout
+            else:
+                needs_timer_check = True
 
-            if response and not self._send_transfer_response(
-                peer_state, peer_ip, addr[1], response
+            if (
+                (
+                    response
+                    and not self._send_transfer_response(
+                        peer_state, peer_ip, addr[1], response
+                    )
+                )
+                or self.error
+                or peer_state.state == state.STATE_ERROR
             ):
-                break
-            if self.error or peer_state.state == state.STATE_ERROR:
                 break
 
     def _run_transfer(self, peer_state, initial_packet):

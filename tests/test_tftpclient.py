@@ -1607,3 +1607,103 @@ def test_client_wait_oack_rfc1350_fallback_and_dally_state(tmp_path):
         t.join(timeout=2)
         sock.close()
     assert seen and TFTPHelper.get_opcode(seen[0]) == proto.OP_ERROR
+
+
+def test_client_transfer_loop_avoids_per_packet_settimeout_and_preserves_starvation_guard(
+    server,
+):
+    srv, root = server
+    blksize = 64
+    payload = bytes(range(256)) * ((blksize * 50) // 256 + 1)
+    payload = payload[: blksize * 50 + 13]  # 51 DATA blocks
+    (root / "fifty.bin").write_bytes(payload)
+
+    with TFTPClient(
+        ("127.0.0.1", srv.port),
+        {proto.TFTP_OPTION_BLKSIZE: blksize, proto.TFTP_OPTION_WINDOWSIZE: 4},
+        timeout=0.5,
+        dally_timeout=0.0,
+    ) as client:
+        recorded_timeouts = []
+        orig_settimeout = client.sock.settimeout
+
+        def spy_settimeout(value):
+            recorded_timeouts.append(value)
+            return orig_settimeout(value)
+
+        client.sock.settimeout = spy_settimeout
+
+        data = client.get_to_memory("fifty.bin")
+        assert data == payload and data.success
+        # Happy-path 51-block RRQ must not call settimeout() per DATA packet.
+        assert len(recorded_timeouts) <= 3
+
+        recorded_timeouts.clear()
+        put_res = client.put_from_memory(payload, "fifty-up.bin")
+        assert put_res.success
+        assert (root / "fifty-up.bin").read_bytes() == payload
+        assert len(recorded_timeouts) <= 3
+
+    # Mid-transfer wrong-TID flood after DATA(1) progresses must still shrink
+    # the socket timeout and trigger an ACK(1) retransmit on time.
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.settimeout(2.0)
+    srv_port = srv_sock.getsockname()[1]
+
+    spoiler = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    spoiler.bind(("127.0.0.1", 0))
+    stop_spoiler = threading.Event()
+    retransmit_time = {}
+
+    def mid_transfer_starvation_server():
+        _req, client_addr = srv_sock.recvfrom(65535)
+        srv_sock.sendto(TFTPHelper.createDATA(1, b"A" * 512), client_addr)
+        ack1, _ = srv_sock.recvfrom(65535)
+        assert TFTPHelper.parseACK(ack1[2:]) == 1
+        t_ack1 = time.monotonic()
+
+        # Flood wrong-TID packets every 5 ms while withholding DATA(2).
+        def flood():
+            while not stop_spoiler.is_set():
+                try:
+                    spoiler.sendto(TFTPHelper.createDATA(2, b"SPOOF"), client_addr)
+                except OSError:
+                    return
+                time.sleep(0.005)
+
+        flooder = threading.Thread(target=flood, daemon=True)
+        flooder.start()
+        try:
+            ack1_retry, _ = srv_sock.recvfrom(65535)
+            retransmit_time["delta"] = time.monotonic() - t_ack1
+            assert TFTPHelper.parseACK(ack1_retry[2:]) == 1
+        finally:
+            stop_spoiler.set()
+            flooder.join(timeout=1.0)
+
+        srv_sock.sendto(TFTPHelper.createDATA(2, b"DONE"), client_addr)
+        ack2, _ = srv_sock.recvfrom(65535)
+        assert TFTPHelper.parseACK(ack2[2:]) == 2
+
+    t = threading.Thread(target=mid_transfer_starvation_server, daemon=True)
+    t.start()
+    try:
+        with TFTPClient(
+            ("127.0.0.1", srv_port),
+            timeout=0.08,
+            retries=10,
+            rfc1350=True,
+            dally_timeout=0.0,
+        ) as client:
+            result = client.get_to_memory("starve.bin")
+    finally:
+        stop_spoiler.set()
+        t.join(timeout=2)
+        srv_sock.close()
+        spoiler.close()
+
+    assert result == b"A" * 512 + b"DONE"
+    assert result.success
+    assert "delta" in retransmit_time
+    assert retransmit_time["delta"] < 0.4
