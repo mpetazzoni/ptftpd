@@ -32,12 +32,18 @@ def test_public_imports_and_lazy_attributes():
         "TFTPTransferError",
         "TFTPHelper",
         "TFTPState",
+        "__version__",
         "client",
         "get_ip_config_for_iface",
         "get_max_udp_datagram_size",
+        "tftpclient",
+        "tftpserver",
     ):
         assert hasattr(ptftplib, name), name
         assert name in ptftplib.__all__
+    assert isinstance(ptftplib.__version__, str) and ptftplib.__version__
+    names = dir(ptftplib)
+    assert len(names) == len(set(names))
     assert TFTPHelper is proto.TFTPHelper
     assert TFTPState is state.TFTPState
     import ptftplib.tftpclient as tc_mod
@@ -86,7 +92,7 @@ def test_client_factory_context_manager_and_raise_on_error(tmp_path):
         srv.stop()
 
 
-def test_notify_engines_return_installable_handlers():
+def test_notify_engines_return_installable_handlers(monkeypatch):
     logger = notify.getLogger("tftpd-test")
     assert logger.handlers
     stream = notify.StreamEngine.install(logger, stream=io.StringIO(), loglevel=100)
@@ -104,6 +110,84 @@ def test_notify_engines_return_installable_handlers():
         assert null in logger.handlers
     finally:
         logger.removeHandler(null)
+
+    # DetailedStreamEngine alias, unknown state fallback, state restoration on
+    # emit error, and dynamic sys.stderr lookup when stream=None.
+    assert notify.DetailedStreamEngine is notify.DetailledStreamEngine
+    captured_stderr = io.StringIO()
+    monkeypatch.setattr("sys.stderr", captured_stderr)
+    detail_logger = notify.getLogger("tftpd-detail-test")
+    detailed = notify.DetailedStreamEngine.install(detail_logger)
+    try:
+        assert detailed.stream is captured_stderr
+        # Records without extra fields are filtered out.
+        detail_logger.info("plain message")
+        assert captured_stderr.getvalue() == ""
+        # Known and unknown state codes both format and restore record.state.
+        seen_states = []
+        cb = notify.CallbackEngine.install(
+            detail_logger,
+            {
+                notify.TRANSFER_STARTED: lambda **kw: seen_states.append(kw["state"]),
+                99: lambda **kw: seen_states.append(kw["state"]),
+            },
+        )
+        try:
+            detail_logger.info(
+                "started",
+                extra={
+                    "host": "127.0.0.1",
+                    "port": 1234,
+                    "file": "a.bin",
+                    "state": notify.TRANSFER_STARTED,
+                },
+            )
+            detail_logger.info(
+                "unknown",
+                extra={
+                    "host": "127.0.0.1",
+                    "port": 1234,
+                    "file": "a.bin",
+                    "state": 99,
+                },
+            )
+            assert "STARTED" in captured_stderr.getvalue()
+            assert "99" in captured_stderr.getvalue()
+            assert seen_states == [notify.TRANSFER_STARTED, 99]
+        finally:
+            detail_logger.removeHandler(cb)
+
+        # Even if underlying emit raises, record.state is restored.
+        class FailingStream:
+            def write(self, _s):
+                raise RuntimeError("boom")
+
+        failing = notify.DetailedStreamEngine(
+            FailingStream(),
+            notify.logging.INFO,
+            "%(message)s %(state)s",
+        )
+        failing.handleError = lambda _r: (_ for _ in ()).throw(RuntimeError("boom"))
+        rec = detail_logger.makeRecord(
+            "tftpd-detail-test",
+            notify.logging.INFO,
+            __file__,
+            1,
+            "msg",
+            (),
+            None,
+            extra={
+                "host": "127.0.0.1",
+                "port": 1,
+                "file": "x",
+                "state": notify.TRANSFER_FAILED,
+            },
+        )
+        with pytest.raises(RuntimeError):
+            failing.emit(rec)
+        assert rec.state == notify.TRANSFER_FAILED
+    finally:
+        detail_logger.removeHandler(detailed)
 
 
 def test_server_cli_argument_parser_and_main_errors(tmp_path, monkeypatch, capsys):
