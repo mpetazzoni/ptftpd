@@ -191,6 +191,7 @@ def test_notify_engines_return_installable_handlers(monkeypatch):
 
 
 def test_server_cli_argument_parser_and_main_errors(tmp_path, monkeypatch, capsys):
+    handlers_before = list(tftpserver.l.handlers)
     assert tftpserver.main(["--help"]) == 0
     out = capsys.readouterr().out
     for flag in (
@@ -272,6 +273,23 @@ def test_server_cli_argument_parser_and_main_errors(tmp_path, monkeypatch, capsy
     )
     assert captured["retransmit_timeout"] == pytest.approx(0.5)
     assert captured["stale_timeout"] == pytest.approx(25.0)
+
+    # KeyboardInterrupt returns 130 cleanly and still closes the server.
+    closed = []
+
+    class InterruptServer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(tftpserver, "TFTPServer", InterruptServer)
+    assert tftpserver.main(["127.0.0.1", str(tmp_path)]) == 130
+    assert closed == [True]
     monkeypatch.undo()
 
     # Configuration errors are reported as clean text, not e.args tuples.
@@ -292,6 +310,8 @@ def test_server_cli_argument_parser_and_main_errors(tmp_path, monkeypatch, capsy
     assert "Error creating a listening socket on port 69" in err
     assert "Address already in use" in err
     assert "EADDRINUSE" in err
+    # main() must never leak StreamEngine handlers across normal or error exits.
+    assert list(tftpserver.l.handlers) == handlers_before
 
 
 def test_incomplete_wrq_cleaned_up_on_server_close(tmp_path):

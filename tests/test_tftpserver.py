@@ -1163,7 +1163,9 @@ def test_negotiated_timeout_prevents_premature_stale_purge(running_server, tmp_p
         assert client_addr in srv.client_registry
         peer_state = srv.client_registry[client_addr]
         # Simulate 2 seconds of idle time (> stale_timeout=1.0s, < timeout=30s).
-        peer_state.last_activity = time.monotonic() - 2.0
+        stale_ts = time.monotonic() - 2.0
+        peer_state.last_seen = stale_ts
+        peer_state.last_activity = stale_ts
         srv._service_transfers()
         assert client_addr in srv.client_registry
 
@@ -1514,7 +1516,9 @@ def test_default_stale_timeout_scales_with_retransmit_timeout(tmp_path):
 
             # 11s idle (> STATE_TIMEOUT_SECS=10, < retransmit_timeout=15):
             # peer must NOT be purged as stale.
-            peer_state.last_activity = time.monotonic() - 11.0
+            stale_ts = time.monotonic() - 11.0
+            peer_state.last_seen = stale_ts
+            peer_state.last_activity = stale_ts
             srv._service_transfers()
             assert client_addr in srv.client_registry
 
@@ -1524,3 +1528,381 @@ def test_default_stale_timeout_scales_with_retransmit_timeout(tmp_path):
             assert TFTPHelper.parseDATA(data[2:]) == (2, b"89")
             peer.send(TFTPHelper.createACK(2))
         assert wait_until(lambda: not srv.client_registry)
+
+
+def test_stale_timeout_triggers_despite_frequent_retransmits(running_server, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "file.bin").write_bytes(b"0123456789")
+    failed = []
+    srv = running_server(
+        root,
+        retransmit_timeout=0.05,
+        max_retries=100,
+        stale_timeout=0.25,
+        notification_callbacks={notify.TRANSFER_FAILED: lambda **kw: failed.append(kw)},
+    )
+
+    with RawPeer(timeout=0.5) as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ("file.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 8})
+        )
+        op, _data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        peer.send(TFTPHelper.createACK(0))
+        op, _data, _ = peer.recv_op()
+        assert op == proto.OP_DATA
+        # Never ACK block 1: server retransmits every 50ms (calling mark_sent),
+        # but stale_timeout (0.25s) must still drop the transfer via last_seen.
+        assert wait_until(lambda: not srv.client_registry, timeout=1.5)
+    assert any(ev["file"] == "file.bin" for ev in failed)
+
+
+def test_server_retransmit_limit_and_start_sending_failure_notify(
+    running_server, tmp_path
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "file.bin").write_bytes(b"0123456789")
+    events = []
+    srv = running_server(
+        root,
+        retransmit_timeout=0.04,
+        max_retries=1,
+        stale_timeout=5.0,
+        notification_callbacks={
+            notify.TRANSFER_STARTED: lambda **kw: events.append(("started", kw)),
+            notify.TRANSFER_FAILED: lambda **kw: events.append(("failed", kw)),
+        },
+    )
+
+    with RawPeer(timeout=0.5) as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createRRQ("file.bin", "octet", {}))
+        op, _data, _ = peer.recv_op()
+        assert op == proto.OP_DATA
+        assert wait_until(lambda: not srv.client_registry, timeout=1.5)
+    assert any(kind == "failed" and kw["file"] == "file.bin" for kind, kw in events)
+
+    # Also verify TRANSFER_FAILED fires when start_sending() hits an OSError
+    # after TRANSFER_STARTED was logged.
+    events.clear()
+
+    class BrokenReader:
+        def read(self, _n=-1):
+            raise OSError(errno.EIO, "disk read failed")
+
+        def close(self):
+            pass
+
+    srv.dynamic_file_handler = lambda _name: (BrokenReader(), 10)
+    with RawPeer(timeout=0.5) as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createRRQ("broken.bin", "octet", {}))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ERROR
+        assert TFTPHelper.parseERROR(data[2:])[0] == proto.ERROR_UNDEF
+    assert [kind for kind, _kw in events] == ["started", "failed"]
+
+
+def test_dynamic_file_handler_enoent_only_and_closes_handles(running_server, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "adir").mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"secret")
+    (root / "escape").symlink_to(outside)
+
+    calls = []
+    opened_seekable = []
+    opened_nonseekable = []
+
+    class TrackedSeekable(io.BytesIO):
+        def __init__(self, data):
+            super().__init__(data)
+            self.was_closed = False
+
+        def close(self):
+            self.was_closed = True
+            super().close()
+
+    class TrackedNonSeekable:
+        def __init__(self, data):
+            self._data = data
+            self._pos = 0
+            self.was_closed = False
+
+        def read(self, n=-1):
+            if self._pos >= len(self._data):
+                return b""
+            if n < 0:
+                chunk = self._data[self._pos :]
+            else:
+                chunk = self._data[self._pos : self._pos + n]
+            self._pos += len(chunk)
+            return chunk
+
+        def close(self):
+            self.was_closed = True
+
+    def handler(filename):
+        calls.append(filename)
+        if filename == "seekable.bin":
+            obj = TrackedSeekable(b"seekable-content")
+            opened_seekable.append(obj)
+            return obj
+        if filename == "nonseekable.bin":
+            obj = TrackedNonSeekable(b"nonseekable-content")
+            opened_nonseekable.append(obj)
+            return obj
+        return None
+
+    srv = running_server(root, dynamic_file_handler=handler)
+
+    # EISDIR must return ERROR_ACCESS_VIOLATION and must NOT invoke dynamic_file_handler.
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createRRQ("adir", "octet", {}))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ERROR
+        assert TFTPHelper.parseERROR(data[2:])[0] == proto.ERROR_ACCESS_VIOLATION
+    assert calls == []
+
+    # Returned seekable file object is owned by server and closed after transfer.
+    assert raw_download(srv.port, "seekable.bin") == b"seekable-content"
+    assert wait_until(lambda: not srv.client_registry)
+    assert len(opened_seekable) == 1 and opened_seekable[0].was_closed
+
+    # Non-seekable source is closed immediately after reading into BytesIO.
+    assert raw_download(srv.port, "nonseekable.bin") == b"nonseekable-content"
+    assert len(opened_nonseekable) == 1 and opened_nonseekable[0].was_closed
+
+    # Invalid size returned alongside a file-like source must still close it.
+    bad_sources = []
+
+    def bad_size_handler(_filename):
+        obj = TrackedSeekable(b"bad-size")
+        bad_sources.append(obj)
+        return obj, "not-an-int"
+
+    srv.dynamic_file_handler = bad_size_handler
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createRRQ("bad-size.bin", "octet", {}))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ERROR
+        assert TFTPHelper.parseERROR(data[2:])[0] == proto.ERROR_UNDEF
+    assert len(bad_sources) == 1
+    assert bad_sources[0].was_closed and bad_sources[0].closed
+
+
+@pytest.mark.parametrize("allow_overwrite", [False, True])
+def test_wrq_rejects_in_jail_and_dangling_symlinks(
+    running_server, tmp_path, allow_overwrite
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    real_file = root / "real.txt"
+    real_file.write_bytes(b"original")
+    real_dir = root / "realdir"
+    real_dir.mkdir()
+
+    # In-jail symlink to existing file.
+    (root / "in-link").symlink_to(real_file)
+    # Dangling in-jail symlink.
+    (root / "dangling-link").symlink_to(root / "target-does-not-exist.txt")
+    # Intermediate in-jail symlink to directory.
+    (root / "dir-link").symlink_to(real_dir)
+
+    srv = running_server(root, allow_overwrite=allow_overwrite)
+
+    for name in ("in-link", "dangling-link", "dir-link/new.txt"):
+        with RawPeer() as peer:
+            peer.server = ("127.0.0.1", srv.port)
+            peer.send(TFTPHelper.createWRQ(name, "octet", {}))
+            op, data, _ = peer.recv_op()
+            assert op == proto.OP_ERROR, name
+            code, _ = TFTPHelper.parseERROR(data[2:])
+            assert code == proto.ERROR_ACCESS_VIOLATION, name
+
+    assert real_file.read_bytes() == b"original"
+    assert not (root / "target-does-not-exist.txt").exists()
+    assert not (real_dir / "new.txt").exists()
+
+
+def test_existing_state_initial_phase_mode_and_touch_false(running_server, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    payload = b"0123456789abcdef"
+    (root / "file.bin").write_bytes(payload)
+    srv = running_server(root, retransmit_timeout=5.0)
+
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        rrq = TFTPHelper.createRRQ("file.bin", "octet", {proto.TFTP_OPTION_BLKSIZE: 8})
+        peer.send(rrq)
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        client_addr = peer.sock.getsockname()
+        peer_state = srv.client_registry[client_addr]
+        old_ts = time.monotonic() - 1.0
+        peer_state.last_activity = old_ts
+        peer_state.last_seen = old_ts
+
+        # Retransmitted RRQ in initial phase resends OACK without touching timers.
+        peer.send(rrq)
+        op, data2, _ = peer.recv_op()
+        assert op == proto.OP_OACK and data2 == data
+        assert peer_state.last_activity == old_ts
+        assert peer_state.last_seen == old_ts
+
+        # Advance transfer past initial phase (ACK 0 -> DATA 1 -> ACK 1 -> DATA 2).
+        peer.send(TFTPHelper.createACK(0))
+        op, d1, _ = peer.recv_op()
+        assert TFTPHelper.parseDATA(d1[2:]) == (1, b"01234567")
+        peer.send(TFTPHelper.createACK(1))
+        op, d2, _ = peer.recv_op()
+        assert TFTPHelper.parseDATA(d2[2:]) == (2, b"89abcdef")
+
+        # Sending RRQ again mid-transfer (same file, same port) must start a
+        # fresh transfer (OACK), NOT retransmit DATA(2).
+        peer.send(rrq)
+        op, _fresh, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+
+        # Different mode for same file in initial phase also starts fresh.
+        peer.send(
+            TFTPHelper.createRRQ("file.bin", "netascii", {proto.TFTP_OPTION_BLKSIZE: 8})
+        )
+        op, _fresh_na, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        assert srv.client_registry[client_addr].mode == "netascii"
+
+
+def test_wrq_rejects_ack0_as_illegal_op(running_server, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    srv = running_server(root)
+
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createWRQ("up.bin", "octet", {}))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ACK and TFTPHelper.parseACK(data[2:]) == 0
+        peer.send(TFTPHelper.createACK(0))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ERROR
+        assert TFTPHelper.parseERROR(data[2:])[0] == proto.ERROR_ILLEGAL_OP
+    assert wait_until(lambda: not srv.client_registry)
+    assert not (root / "up.bin").exists()
+
+
+def test_server_start_guard_when_serve_forever_running_directly(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "ok.bin").write_bytes(b"still-serving")
+    with TFTPServer("127.0.0.1", str(root), port=0) as srv:
+        direct = threading.Thread(target=srv.serve_forever, daemon=True)
+        direct.start()
+        assert wait_until(lambda: srv._serving)
+        # start() must NOT spawn a second concurrent serve_forever() thread.
+        returned = srv.start()
+        assert returned is direct
+        assert srv._thread is None
+        # Concurrent direct serve_forever() call returns immediately without
+        # disrupting the active serving loop.
+        srv.serve_forever()
+        assert srv._serving
+        assert raw_download(srv.port, "ok.bin") == b"still-serving"
+        srv.shutdown()
+        direct.join(timeout=2.0)
+        assert not direct.is_alive()
+
+
+def test_rrq_netascii_omits_tsize_in_oack(running_server, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "text.txt").write_bytes(b"line1\nline2\n")
+    srv = running_server(root)
+
+    # With blksize + tsize in netascii mode: OACK contains blksize, NOT tsize.
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ(
+                "text.txt",
+                "netascii",
+                {proto.TFTP_OPTION_BLKSIZE: 16, proto.TFTP_OPTION_TSIZE: 0},
+            )
+        )
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        oack = TFTPHelper.parseOACK(data[2:])
+        assert oack == {proto.TFTP_OPTION_BLKSIZE: "16"}
+        assert proto.TFTP_OPTION_TSIZE not in oack
+        peer.send(TFTPHelper.createERROR(proto.ERROR_UNDEF, "done"))
+
+    # With ONLY tsize in netascii mode: no options negotiated -> DATA(1) directly.
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ("text.txt", "netascii", {proto.TFTP_OPTION_TSIZE: 0})
+        )
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_DATA
+        num, chunk = TFTPHelper.parseDATA(data[2:])
+        assert num == 1 and chunk == b"line1\r\nline2\r\n"
+        peer.send(TFTPHelper.createACK(1))
+
+
+def test_server_init_validation_and_iface_guards(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+
+    for bad_kwargs in (
+        {"timeout": 0},
+        {"timeout": -1},
+        {"timeout": float("nan")},
+        {"retransmit_timeout": 0},
+        {"retransmit_timeout": float("inf")},
+        {"stale_timeout": 0},
+        {"stale_timeout": -2},
+        {"max_retries": -1},
+    ):
+        with pytest.raises(ValueError):
+            TFTPServer("127.0.0.1", str(root), port=0, **bad_kwargs)
+
+    # Leading-dash iface must not be passed to ifconfig.
+    ifconfig_calls = []
+
+    def spy_check_output(cmd, *args, **kwargs):
+        ifconfig_calls.append(cmd)
+        raise FileNotFoundError("ifconfig")
+
+    monkeypatch.setattr(tftpserver.subprocess, "check_output", spy_check_output)
+    with pytest.raises(TFTPServerConfigurationError):
+        get_ip_config_for_iface("-a")
+    assert ifconfig_calls == []
+
+    # Adapter root.setter normalizes via realpath.
+    with TFTPServer("127.0.0.1", str(root), port=0) as srv:
+        sub = root / "sub"
+        sub.mkdir()
+        srv.server.root = str(sub / ".")
+        assert srv.root == os.path.realpath(str(sub))
+
+    # serveWRQ (allow_overwrite=False) cleans up file if os.fdopen fails.
+    with TFTPServer("127.0.0.1", str(root), port=0) as srv:
+        srv.start()
+        monkeypatch.setattr(
+            tftpserver.os,
+            "fdopen",
+            lambda _fd, _mode: (_ for _ in ()).throw(OSError(errno.EMFILE, "boom")),
+        )
+        with RawPeer() as peer:
+            peer.server = ("127.0.0.1", srv.port)
+            peer.send(TFTPHelper.createWRQ("fdopen-fail.bin", "octet", {}))
+            op, _data, _ = peer.recv_op()
+            assert op == proto.OP_ERROR
+        assert not (root / "fdopen-fail.bin").exists()
