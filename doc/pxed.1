@@ -7,9 +7,9 @@ pxed \- Combined PXE DHCP and TFTP server
 .SH DESCRIPTION
 .B pxed
 runs
-.BR dhcpd "(1)
+.BR dhcpd "(1)"
 and
-.BR ptftpd "(1)
+.BR ptftpd "(1)"
 together for PXE booting. It accepts the DHCP options plus the TFTP root
 directory and boot filename; DHCP NAK/server-id handling matches
 .BR dhcpd "(1),"
@@ -22,6 +22,14 @@ Show help and usage.
 .TP
 \-r, \-\-rfc1350
 Strict RFC 1350 mode for the TFTP server.
+.TP
+.B \-\-timeout=SECONDS
+Per-packet TFTP retransmit timeout in seconds (default: 1).
+.TP
+.B \-\-stale-timeout=SECONDS
+Idle timeout in seconds before dropping stale TFTP transfers (default: 10).
+Transfers that negotiate a larger RFC 2349 timeout are kept alive for at least
+their negotiated timeout window.
 .TP
 .RB \-g " ROUTER", " " \-\-gateway= "ROUTER"
 Default gateway (default: PXE server IP).
