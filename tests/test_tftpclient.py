@@ -1458,7 +1458,7 @@ def test_client_low_correctness_guards(server, tmp_path, monkeypatch, capsys):
         st = state.TFTPState(("127.0.0.1", srv.port), proto.OP_RRQ, "", "f", "octet")
         assert client._process_packet(st, b"") is None
         assert client._process_packet(st, b"\x00") is None
-        assert st.state is None
+        assert st.state is state.TransferState.INIT
         err_out = client._process_packet(st, b"\x00\x99")
         assert st.state == state.STATE_ERROR
         assert st.error == proto.ERROR_ILLEGAL_OP
@@ -1543,3 +1543,67 @@ def test_client_zero_retries_reports_connection_timed_out():
 
     assert not res.success
     assert res.error == "Connection timed out."
+
+
+def test_client_wait_oack_rfc1350_fallback_and_dally_state(tmp_path):
+    # Server in strict RFC 1350 mode ignores options and replies with DATA(1)
+    # on RRQ and ACK(0) on WRQ while the client is in WAIT_OACK.
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "hello.bin").write_bytes(b"fallback payload")
+    srv = tftpclient_server(root, strict_rfc1350=True)
+    try:
+        with TFTPClient(
+            ("127.0.0.1", srv.port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 64, proto.TFTP_OPTION_WINDOWSIZE: 4},
+            timeout=0.5,
+            dally_timeout=0.01,
+        ) as client:
+            data = client.get_to_memory("hello.bin")
+            assert data == b"fallback payload" and data.success
+            assert client.PTFTP_STATE.state is state.TransferState.DALLY
+            assert client.PTFTP_STATE.done
+
+            put_res = client.put_from_memory(b"wrq fallback", "up.bin")
+            assert put_res.success
+            assert client.PTFTP_STATE.state is state.TransferState.COMPLETED
+            assert (root / "up.bin").read_bytes() == b"wrq fallback"
+
+        # Without dally_timeout, download finishes in COMPLETED (not DALLY).
+        with TFTPClient(
+            ("127.0.0.1", srv.port),
+            opts={proto.TFTP_OPTION_BLKSIZE: 64},
+            timeout=0.5,
+            dally_timeout=0.0,
+        ) as client:
+            data = client.get_to_memory("hello.bin")
+            assert data == b"fallback payload" and data.success
+            assert client.PTFTP_STATE.state is state.TransferState.COMPLETED
+    finally:
+        srv.stop()
+
+    # In WAIT_OACK on WRQ, an incoherent non-zero ACK fails immediately.
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(2.0)
+    port = sock.getsockname()[1]
+    seen = []
+
+    def bad_ack_server():
+        _req, addr = sock.recvfrom(65535)
+        sock.sendto(TFTPHelper.createACK(5), addr)
+        pkt, _ = sock.recvfrom(65535)
+        seen.append(pkt)
+
+    t = threading.Thread(target=bad_ack_server, daemon=True)
+    t.start()
+    try:
+        with TFTPClient(("127.0.0.1", port), timeout=0.5) as client:
+            res = client.put_from_memory(b"abc", "bad-ack.bin")
+            assert not res.success
+            assert res.error_code == proto.ERROR_ILLEGAL_OP
+            assert client.PTFTP_STATE.state is state.TransferState.FAILED
+    finally:
+        t.join(timeout=2)
+        sock.close()
+    assert seen and TFTPHelper.get_opcode(seen[0]) == proto.OP_ERROR

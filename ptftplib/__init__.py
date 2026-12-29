@@ -5,12 +5,15 @@ Primary public API::
     from ptftplib import TFTPServer, TFTPClient, TransferResult
 """
 
-from . import notify, proto, state
+from . import fsm, notify, proto, state
+from .fsm import InvalidTransitionError, StateMachine, TransitionTable
 from .proto import TFTPHelper
-from .state import TFTPState
+from .state import TFTPState, TransferEvent, TransferState
 from .version import version as __version__
 
 __all__ = [
+    "InvalidTransitionError",
+    "StateMachine",
     "TFTPClient",
     "TFTPHelper",
     "TFTPServer",
@@ -18,9 +21,13 @@ __all__ = [
     "TFTPState",
     "TFTPTransferError",
     "TransferBytes",
+    "TransferEvent",
     "TransferResult",
+    "TransferState",
+    "TransitionTable",
     "__version__",
     "client",
+    "fsm",
     "get_ip_config_for_iface",
     "get_max_udp_datagram_size",
     "notify",

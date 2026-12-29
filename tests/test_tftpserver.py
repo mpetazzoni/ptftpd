@@ -1112,6 +1112,8 @@ def test_wrq_dally_only_reacks_matching_final_data_once(running_server, tmp_path
         client_addr = peer.sock.getsockname()
         assert wait_until(lambda: client_addr in srv.dally_registry)
         dally = srv.dally_registry[client_addr]
+        assert dally.state is state.TransferState.DALLY
+        assert dally.done
         dally_until = dally.dally_until
 
         # A retransmitted copy of the final DATA block is re-ACKed without
@@ -1906,3 +1908,86 @@ def test_server_init_validation_and_iface_guards(tmp_path, monkeypatch):
             op, _data, _ = peer.recv_op()
             assert op == proto.OP_ERROR
         assert not (root / "fdopen-fail.bin").exists()
+
+
+def test_server_rrq_fsm_state_progression(running_server, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "two.bin").write_bytes(b"01234567XY")  # 2 blocks at blksize=8
+    srv = running_server(root, retransmit_timeout=5.0)
+
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(
+            TFTPHelper.createRRQ(
+                "two.bin",
+                "octet",
+                {proto.TFTP_OPTION_BLKSIZE: 8, proto.TFTP_OPTION_WINDOWSIZE: 1},
+            )
+        )
+        op, _data, _ = peer.recv_op()
+        assert op == proto.OP_OACK
+        addr = peer.sock.getsockname()
+        peer_state = srv.client_registry[addr]
+        assert peer_state.state is state.TransferState.SEND_OACK
+
+        # ACK(0) -> SENDING (block 1 of 2 is full blksize=8).
+        peer.send(TFTPHelper.createACK(0))
+        op, d1, _ = peer.recv_op()
+        assert op == proto.OP_DATA and TFTPHelper.parseDATA(d1[2:]) == (1, b"01234567")
+        assert peer_state.state is state.TransferState.SENDING
+
+        # ACK(1) -> SENDING_LAST (block 2 of 2 is short: 2 bytes < 8).
+        peer.send(TFTPHelper.createACK(1))
+        op, d2, _ = peer.recv_op()
+        assert op == proto.OP_DATA and TFTPHelper.parseDATA(d2[2:]) == (2, b"XY")
+        assert peer_state.state is state.TransferState.SENDING_LAST
+
+        # ACK(2) -> COMPLETED and removed from active client registry.
+        peer.send(TFTPHelper.createACK(2))
+        assert wait_until(lambda: addr not in srv.client_registry)
+        assert peer_state.state is state.TransferState.COMPLETED
+        assert peer_state.done
+
+
+def test_wrq_commit_upload_failure_marks_state_failed_and_purges_temp(
+    running_server, tmp_path, monkeypatch
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    target = root / "over.bin"
+    target.write_bytes(b"original")
+    srv = running_server(root, allow_overwrite=True)
+
+    with RawPeer() as peer:
+        peer.server = ("127.0.0.1", srv.port)
+        peer.send(TFTPHelper.createWRQ("over.bin", "octet", {}))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ACK and TFTPHelper.parseACK(data[2:]) == 0
+
+        addr = peer.sock.getsockname()
+        peer_state = srv.client_registry[addr]
+        temp_path = peer_state.temp_filepath
+        assert temp_path is not None and os.path.exists(temp_path)
+
+        # Simulate atomic replace failing with ENOSPC during commit.
+        def failing_replace(_src, _dst):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(tftpserver.os, "replace", failing_replace)
+
+        peer.send(TFTPHelper.createDATA(1, b"updated"))
+        op, data, _ = peer.recv_op()
+        assert op == proto.OP_ERROR
+        code, _msg = TFTPHelper.parseERROR(data[2:])
+        assert code == proto.ERROR_DISK_FULL
+
+        assert wait_until(lambda: addr not in srv.client_registry)
+        assert addr not in srv.dally_registry
+        assert peer_state.state is state.TransferState.FAILED
+        assert peer_state.done is False
+        assert peer_state.pending_complete is False
+        assert peer_state.error == proto.ERROR_DISK_FULL
+        assert not os.path.exists(temp_path)
+        assert target.read_bytes() == b"original"
+        assert [p.name for p in root.iterdir()] == ["over.bin"]

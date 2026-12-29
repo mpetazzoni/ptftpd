@@ -25,15 +25,21 @@ from ptftplib import (
 
 def test_public_imports_and_lazy_attributes():
     for name in (
+        "InvalidTransitionError",
+        "StateMachine",
         "TFTPServer",
         "TFTPClient",
+        "TransferEvent",
         "TransferResult",
         "TransferBytes",
+        "TransferState",
         "TFTPTransferError",
         "TFTPHelper",
         "TFTPState",
+        "TransitionTable",
         "__version__",
         "client",
+        "fsm",
         "get_ip_config_for_iface",
         "get_max_udp_datagram_size",
         "tftpclient",
