@@ -233,20 +233,29 @@ def _close_dhcp(dhcp):
     close = getattr(dhcp, "close", None)
     if callable(close):
         close()
-    else:
-        server = getattr(dhcp, "server", None)
-        server_close = getattr(server, "close", None)
-        if callable(server_close):
-            server_close()
+        return
+    server = getattr(dhcp, "server", None)
+    server_close = getattr(server, "close", None)
+    if callable(server_close):
+        server_close()
 
 
-def main(argv=None):
-    parser = build_arg_parser()
+def _validate_network_options(options):
     try:
-        options = parser.parse_args(argv)
-    except SystemExit as exc:
-        return exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+        if options.router is not None:
+            dhcpserver.validate_ipv4(options.router, "router/gateway")
+        if options.tftp_server is not None:
+            dhcpserver.validate_ipv4(options.tftp_server, "TFTP server")
+        for name_server in options.name_servers or []:
+            dhcpserver.validate_ipv4(name_server, "name server")
+        validate_bootfile(options.bootfile)
+    except ValueError as e:
+        sys.stderr.write(f"Configuration error: {e}\n")
+        return 1
+    return None
 
+
+def _validate_cli_options(options, parser):
     if options.iface is None or options.root is None or options.bootfile is None:
         parser.print_help(sys.stderr)
         return 1
@@ -267,97 +276,116 @@ def main(argv=None):
         sys.stderr.write("Stale timeout must be greater than 0.\n")
         return 2
 
-    try:
-        if options.router is not None:
-            dhcpserver.validate_ipv4(options.router, "router/gateway")
-        if options.tftp_server is not None:
-            dhcpserver.validate_ipv4(options.tftp_server, "TFTP server")
-        for name_server in options.name_servers or []:
-            dhcpserver.validate_ipv4(name_server, "name server")
-        validate_bootfile(options.bootfile)
-    except ValueError as e:
-        sys.stderr.write(f"Configuration error: {e}\n")
-        return 1
+    return _validate_network_options(options)
 
-    # Setup notification logging
+
+def _install_log_handlers(loglevel):
     installed_handlers = []
     for logger in (l, dhcpserver.l, tftpserver.l):
         handler = notify.StreamEngine.install(
             logger,
             stream=sys.stdout,
-            loglevel=options.loglevel,
+            loglevel=loglevel,
             fmt="%(levelname)s(%(name)s): %(message)s",
         )
         if handler is not None:
             installed_handlers.append((logger, handler))
+    return installed_handlers
+
+
+def _start_servers(options):
+    dhcp = None
+    try:
+        dhcp = DHCPThread(
+            options.iface,
+            options.bootfile,
+            options.router,
+            options.answer_all_requests,
+            options.name_servers,
+            scope=options.scope,
+            accept_known_clients=options.accept_known_clients,
+            tftp_server=options.tftp_server,
+        )
+        tftp = tftpserver.TFTPServer(
+            options.iface,
+            options.root,
+            strict_rfc1350=options.strict_rfc1350,
+            retransmit_timeout=options.timeout,
+            stale_timeout=options.stale_timeout,
+        )
+        return dhcp, tftp, None
+    except tftpserver.TFTPServerConfigurationError as e:
+        _close_dhcp(dhcp)
+        sys.stderr.write(f"TFTP server configuration error: {e}!\n")
+        return None, None, 1
+    except NotImplementedError as e:
+        _close_dhcp(dhcp)
+        sys.stderr.write(f"{e}\n")
+        return None, None, 1
+    except ValueError as e:
+        _close_dhcp(dhcp)
+        sys.stderr.write(f"Configuration error: {e}\n")
+        return None, None, 1
+    except OSError as e:
+        _close_dhcp(dhcp)
+        code = errno.errorcode.get(e.errno, e.errno)
+        sys.stderr.write(f"Socket error ({code}): {e}!\n")
+        return None, None, 1
+    except BaseException:
+        _close_dhcp(dhcp)
+        raise
+
+
+def _stop_servers(dhcp, tftp):
+    shutdown = getattr(dhcp, "shutdown", None)
+    if callable(shutdown):
+        shutdown()
+    is_alive = getattr(dhcp, "is_alive", None)
+    join = getattr(dhcp, "join", None)
+    if callable(join) and (not callable(is_alive) or is_alive()):
+        join(timeout=5.0)
+    _close_dhcp(dhcp)
+    tftp.server_close()
+
+
+def _serve_pxe(dhcp, tftp):
+    set_cb = getattr(dhcp, "set_fatal_error_callback", None)
+    tftp_shutdown = getattr(tftp, "shutdown", None)
+    if callable(set_cb) and callable(tftp_shutdown):
+        set_cb(lambda _exc: tftp_shutdown())
 
     try:
-        dhcp = None
-        try:
-            dhcp = DHCPThread(
-                options.iface,
-                options.bootfile,
-                options.router,
-                options.answer_all_requests,
-                options.name_servers,
-                scope=options.scope,
-                accept_known_clients=options.accept_known_clients,
-                tftp_server=options.tftp_server,
-            )
-            tftp = tftpserver.TFTPServer(
-                options.iface,
-                options.root,
-                strict_rfc1350=options.strict_rfc1350,
-                retransmit_timeout=options.timeout,
-                stale_timeout=options.stale_timeout,
-            )
-        except tftpserver.TFTPServerConfigurationError as e:
-            _close_dhcp(dhcp)
-            sys.stderr.write(f"TFTP server configuration error: {e}!\n")
-            return 1
-        except NotImplementedError as e:
-            _close_dhcp(dhcp)
-            sys.stderr.write(f"{e}\n")
-            return 1
-        except ValueError as e:
-            _close_dhcp(dhcp)
-            sys.stderr.write(f"Configuration error: {e}\n")
-            return 1
-        except OSError as e:
-            _close_dhcp(dhcp)
-            code = errno.errorcode.get(e.errno, e.errno)
-            sys.stderr.write(f"Socket error ({code}): {e}!\n")
-            return 1
-        except BaseException:
-            _close_dhcp(dhcp)
-            raise
+        dhcp.start()
+        tftp.serve_forever()
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        _stop_servers(dhcp, tftp)
 
-        set_cb = getattr(dhcp, "set_fatal_error_callback", None)
-        tftp_shutdown = getattr(tftp, "shutdown", None)
-        if callable(set_cb) and callable(tftp_shutdown):
-            set_cb(lambda _exc: tftp_shutdown())
+    dhcp_error = getattr(dhcp, "error", None)
+    if dhcp_error is not None:
+        sys.stderr.write(f"DHCP server failed: {dhcp_error}\n")
+        return 1
+    return 0
 
-        try:
-            dhcp.start()
-            tftp.serve_forever()
-        except KeyboardInterrupt:
-            return 130
-        finally:
-            shutdown = getattr(dhcp, "shutdown", None)
-            if callable(shutdown):
-                shutdown()
-            is_alive = getattr(dhcp, "is_alive", None)
-            join = getattr(dhcp, "join", None)
-            if callable(join) and (not callable(is_alive) or is_alive()):
-                join(timeout=5.0)
-            _close_dhcp(dhcp)
-            tftp.server_close()
 
-        dhcp_error = getattr(dhcp, "error", None)
-        if dhcp_error is not None:
-            sys.stderr.write(f"DHCP server failed: {dhcp_error}\n")
-            return 1
-        return 0
+def main(argv=None):
+    parser = build_arg_parser()
+    try:
+        options = parser.parse_args(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+
+    error_rc = _validate_cli_options(options, parser)
+    if error_rc is not None:
+        return error_rc
+
+    installed_handlers = _install_log_handlers(options.loglevel)
+    try:
+        dhcp, tftp, error_rc = _start_servers(options)
+        if error_rc is not None:
+            return error_rc
+        return _serve_pxe(dhcp, tftp)
     finally:
         for logger, handler in installed_handlers:
             logger.removeHandler(handler)
