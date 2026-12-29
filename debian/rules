@@ -9,4 +9,4 @@ export PYBUILD_AFTER_TEST = rm -rf {build_dir}/bin
 	dh $@ --buildsystem=pybuild
 
 override_dh_installchangelogs:
-	dh_installchangelogs CHANGELOG.rst
+	dh_installchangelogs CHANGELOG.md

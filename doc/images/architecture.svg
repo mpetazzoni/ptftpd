@@ -1,0 +1,165 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 464" width="900" height="464" role="img" aria-label="pTFTPd architecture showing pxed combining dhcpd and ptftpd to network-boot remote devices">
+  <defs>
+    <linearGradient id="card-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#131f35"/>
+    </linearGradient>
+    <linearGradient id="hero-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#12273e"/>
+      <stop offset="100%" stop-color="#0f1d31"/>
+    </linearGradient>
+    <marker id="arrow-teal-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M1 1.5 L9 5 L1 8.5 z" fill="#2dd4bf"/>
+    </marker>
+    <marker id="arrow-teal-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M9 1.5 L1 5 L9 8.5 z" fill="#2dd4bf"/>
+    </marker>
+    <marker id="arrow-cyan-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M1 1.5 L9 5 L1 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrow-cyan-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M9 1.5 L1 5 L9 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrow-indigo-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M1 1.5 L9 5 L1 8.5 z" fill="#818cf8"/>
+    </marker>
+    <marker id="arrow-indigo-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M9 1.5 L1 5 L9 8.5 z" fill="#818cf8"/>
+    </marker>
+  </defs>
+
+  <!-- Outer dark card -->
+  <rect x="1" y="1" width="898" height="462" rx="14" fill="url(#card-bg)" stroke="#334155" stroke-width="1.4"/>
+
+  <!-- Header -->
+  <text x="26" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#f8fafc">pTFTPd Architecture</text>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#cbd5e1">
+    <circle cx="474" cy="29" r="4" fill="#2dd4bf"/>
+    <text x="484" y="33">DHCP / BOOTP (Linux)</text>
+    <circle cx="622" cy="29" r="4" fill="#38bdf8"/>
+    <text x="632" y="33">TFTP (Cross-platform)</text>
+    <circle cx="774" cy="29" r="4" fill="#818cf8"/>
+    <text x="784" y="33">Python API</text>
+  </g>
+  <line x1="20" y1="48" x2="880" y2="48" stroke="#1e293b" stroke-width="1.2"/>
+
+  <!-- Column headers -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#64748b" letter-spacing="1.3" text-anchor="middle">
+    <text x="145" y="68">REMOTE DEVICES &amp; CLIENTS</text>
+    <text x="386" y="68">WIRE INTERACTIONS</text>
+    <text x="689" y="68">pTFTPd APPLICATIONS</text>
+  </g>
+
+  <!-- ==================== LEFT COLUMN ==================== -->
+  <!-- Remote PXE / BOOTP Device -->
+  <g>
+    <rect x="26" y="80" width="238" height="190" rx="10" fill="#162033" stroke="#2dd4bf" stroke-opacity="0.7" stroke-width="1.3"/>
+    <text x="42" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#f8fafc">Remote PXE / BOOTP Device</text>
+    <text x="42" y="125" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#94a3b8">Network-booting host or board</text>
+    <line x1="42" y1="140" x2="248" y2="140" stroke="#1e293b" stroke-width="1"/>
+
+    <!-- Step 1 -->
+    <circle cx="51" cy="164" r="9.5" fill="#0b2d30" stroke="#2dd4bf" stroke-width="1"/>
+    <text x="51" y="167.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#5eead4" text-anchor="middle">1</text>
+    <text x="69" y="167.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#5eead4">Gets IP, TFTP host &amp; bootfile</text>
+
+    <!-- Step 2 -->
+    <circle cx="51" cy="200" r="9.5" fill="#0b2844" stroke="#38bdf8" stroke-width="1"/>
+    <text x="51" y="203.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#7dd3fc" text-anchor="middle">2</text>
+    <text x="69" y="203.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#7dd3fc">Downloads boot image</text>
+
+    <!-- Step 3 -->
+    <circle cx="51" cy="236" r="9.5" fill="#1e293b" stroke="#64748b" stroke-width="1"/>
+    <text x="51" y="239.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#e2e8f0" text-anchor="middle">3</text>
+    <text x="69" y="239.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#e2e8f0">Boots OS over the network</text>
+  </g>
+
+  <!-- ptftp CLI Client -->
+  <g>
+    <rect x="26" y="318" width="238" height="48" rx="9" fill="#162033" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="1.2"/>
+    <text x="42" y="339" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700" fill="#7dd3fc">ptftp</text>
+    <text x="86" y="339" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f1f5f9">Interactive TFTP Client</text>
+    <text x="42" y="356" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#94a3b8">RFC 1350, 2347–2349, 7440</text>
+  </g>
+
+  <!-- Python App (ptftplib) -->
+  <g>
+    <rect x="26" y="374" width="238" height="48" rx="9" fill="#162033" stroke="#818cf8" stroke-opacity="0.65" stroke-width="1.2"/>
+    <text x="42" y="395" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700" fill="#a5b4fc">ptftplib</text>
+    <text x="108" y="395" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f1f5f9">Python Library</text>
+    <text x="42" y="412" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">TFTPClient &amp; TFTPServer API</text>
+  </g>
+
+  <!-- ==================== RIGHT COLUMN ==================== -->
+  <!-- Standalone sibling: bootpd -->
+  <g>
+    <rect x="504" y="80" width="370" height="58" rx="10" fill="#162033" stroke="#2dd4bf" stroke-opacity="0.45" stroke-dasharray="4,3" stroke-width="1.2"/>
+    <text x="520" y="103" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#5eead4">bootpd</text>
+    <text x="576" y="103" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#f1f5f9">Minimal BOOTP Server</text>
+    <rect x="790" y="89" width="70" height="19" rx="4" fill="#0b2d30" stroke="#2dd4bf" stroke-opacity="0.65" stroke-width="1"/>
+    <text x="825" y="102" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#5eead4" text-anchor="middle">UDP 67/68</text>
+    <text x="520" y="123" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#5eead4">RFC 951, 1497</text>
+    <text x="612" y="123" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">· Legacy BOOTP leases &amp; bootfile</text>
+  </g>
+
+  <!-- HERO BOX: pxed -->
+  <g>
+    <rect x="504" y="152" width="370" height="270" rx="12" fill="url(#hero-bg)" stroke="#2dd4bf" stroke-width="1.8"/>
+    <line x1="520" y1="153.5" x2="858" y2="153.5" stroke="#2dd4bf" stroke-opacity="0.65" stroke-width="2"/>
+
+    <!-- Hero header -->
+    <text x="520" y="179" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" font-weight="700" fill="#5eead4">pxed</text>
+    <text x="568" y="179" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">One-Command PXE Server</text>
+    <rect x="784" y="164" width="76" height="20" rx="5" fill="#0b2d30" stroke="#2dd4bf" stroke-width="1"/>
+    <text x="822" y="177.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#5eead4" text-anchor="middle">ALL-IN-ONE</text>
+
+    <text x="520" y="199" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#cbd5e1">Runs dhcpd + ptftpd together in one process (or standalone)</text>
+
+    <!-- Inner box 1: dhcpd -->
+    <rect x="518" y="212" width="342" height="72" rx="8" fill="#0f172a" stroke="#2dd4bf" stroke-opacity="0.65" stroke-width="1.2"/>
+    <text x="532" y="235" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#5eead4">dhcpd</text>
+    <text x="580" y="235" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#f1f5f9">PXE DHCP Server</text>
+    <rect x="776" y="221" width="70" height="19" rx="4" fill="#0b2d30" stroke="#2dd4bf" stroke-opacity="0.7" stroke-width="1"/>
+    <text x="811" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#5eead4" text-anchor="middle">UDP 67/68</text>
+    <text x="532" y="254" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">IP scopes, MAC leases &amp; PXE bootfile</text>
+    <text x="532" y="272" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#5eead4">RFC 2131 · PXE Option 60</text>
+
+    <!-- Inner box 2: ptftpd -->
+    <rect x="518" y="294" width="342" height="114" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.75" stroke-width="1.2"/>
+    <text x="532" y="324" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#7dd3fc">ptftpd</text>
+    <text x="588" y="324" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#f1f5f9">TFTP Server</text>
+    <rect x="790" y="310" width="56" height="19" rx="4" fill="#0b2844" stroke="#38bdf8" stroke-opacity="0.75" stroke-width="1"/>
+    <text x="818" y="323" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#7dd3fc" text-anchor="middle">UDP 69</text>
+    <text x="532" y="351" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#94a3b8">Serves boot images, static root, or dynamic files</text>
+    <text x="532" y="376" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#7dd3fc">RFC 1350, 2347, 2348, 2349, 7440</text>
+  </g>
+
+  <!-- ==================== ARROWS & LABELS (ZERO CROSSINGS) ==================== -->
+  <!-- 1. Remote Device <-> bootpd (optional dashed) -->
+  <line x1="266" y1="109" x2="502" y2="109" stroke="#2dd4bf" stroke-opacity="0.75" stroke-width="1.6" stroke-dasharray="4,3" marker-start="url(#arrow-teal-start)" marker-end="url(#arrow-teal-end)"/>
+  <text x="386" y="100" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#5eead4" text-anchor="middle">BOOTP (UDP 67/68)</text>
+  <text x="386" y="124" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.5" fill="#64748b" text-anchor="middle">optional legacy boot</text>
+
+  <!-- 2. Remote Device <-> dhcpd (Step 1: DHCP) -->
+  <line x1="266" y1="234" x2="516" y2="234" stroke="#2dd4bf" stroke-width="2" marker-start="url(#arrow-teal-start)" marker-end="url(#arrow-teal-end)"/>
+  <text x="386" y="224" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#5eead4" text-anchor="middle">1. DHCP (UDP 67/68)</text>
+  <text x="386" y="249" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#cbd5e1" text-anchor="middle">IP lease + bootfile</text>
+
+  <!-- 3. Remote Device <-> ptftpd (Step 2: TFTP boot image) -->
+  <path d="M266 258 L284 258 L284 306 L516 306" fill="none" stroke="#38bdf8" stroke-width="2" marker-start="url(#arrow-cyan-start)" marker-end="url(#arrow-cyan-end)"/>
+  <text x="388" y="297" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#7dd3fc" text-anchor="middle">2. TFTP (UDP 69)</text>
+  <text x="388" y="320" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#cbd5e1" text-anchor="middle">boot image transfer</text>
+
+  <!-- 4. ptftp <-> ptftpd -->
+  <line x1="266" y1="352" x2="516" y2="352" stroke="#38bdf8" stroke-width="1.8" marker-start="url(#arrow-cyan-start)" marker-end="url(#arrow-cyan-end)"/>
+  <text x="386" y="344" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#7dd3fc" text-anchor="middle">TFTP (UDP 69)</text>
+
+  <!-- 5. ptftplib <-> ptftpd -->
+  <line x1="266" y1="396" x2="516" y2="396" stroke="#818cf8" stroke-width="1.8" marker-start="url(#arrow-indigo-start)" marker-end="url(#arrow-indigo-end)"/>
+  <text x="386" y="388" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#a5b4fc" text-anchor="middle">TFTP (UDP 69)</text>
+
+  <!-- Footer -->
+  <line x1="20" y1="436" x2="880" y2="436" stroke="#1e293b" stroke-width="1"/>
+  <text x="26" y="452" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">Pure Python 3.11+ · Zero runtime dependencies · GPL-3.0-or-later</text>
+  <text x="874" y="452" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b" text-anchor="end">github.com/mpetazzoni/ptftpd</text>
+</svg>

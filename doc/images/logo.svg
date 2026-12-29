@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 580 136" width="580" height="136" role="img" aria-label="pTFTPd — Pure-Python TFTP and PXE Tool Suite">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#17253d"/>
+    </linearGradient>
+    <linearGradient id="emblem-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1526"/>
+      <stop offset="100%" stop-color="#112240"/>
+    </linearGradient>
+    <linearGradient id="accent-cyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="accent-teal" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#14b8a6"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Self-contained rounded dark card (renders crisply on light and dark themes) -->
+  <rect x="1" y="1" width="578" height="134" rx="16" fill="url(#bg)" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Subtle top highlight rail -->
+  <line x1="20" y1="2.5" x2="560" y2="2.5" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="1"/>
+
+  <!-- Emblem badge -->
+  <rect x="22" y="20" width="96" height="96" rx="16" fill="url(#emblem-bg)" stroke="#1e3a5f" stroke-width="1.5"/>
+  <!-- Corner precision ticks inside emblem -->
+  <path d="M30 34 L30 28 L36 28 M104 28 L110 28 L110 34 M30 102 L30 108 L36 108 M104 108 L110 108 L110 102" fill="none" stroke="#334155" stroke-width="1.2" stroke-linecap="round"/>
+
+  <!-- Top lane: windowed TFTP DATA packets streaming left-to-right -->
+  <rect x="35" y="38" width="12" height="12" rx="3" fill="#38bdf8" fill-opacity="0.35"/>
+  <rect x="51" y="38" width="12" height="12" rx="3" fill="#38bdf8" fill-opacity="0.65"/>
+  <rect x="67" y="38" width="16" height="12" rx="3" fill="url(#accent-cyan)"/>
+  <path d="M87 44 L103 44 M97 38.5 L103.5 44 L97 49.5" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Middle lane: PXE / network boot handoff chevron + carrier -->
+  <circle cx="40" cy="68" r="4.5" fill="#2dd4bf"/>
+  <line x1="49" y1="68" x2="75" y2="68" stroke="#2dd4bf" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M71 61 L79 68 L71 75" fill="none" stroke="#2dd4bf" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M82 61 L90 68 L82 75" fill="none" stroke="#2dd4bf" stroke-opacity="0.7" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="96" y="61" width="8" height="14" rx="2" fill="#2dd4bf" fill-opacity="0.85"/>
+
+  <!-- Bottom lane: ACK return packet streaming right-to-left -->
+  <path d="M53 92 L37 92 M43 86.5 L36.5 92 L43 97.5" fill="none" stroke="#818cf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="59" y="86" width="16" height="12" rx="3" fill="#818cf8"/>
+  <rect x="79" y="86" width="12" height="12" rx="3" fill="#818cf8" fill-opacity="0.55"/>
+  <rect x="95" y="86" width="9" height="12" rx="3" fill="#818cf8" fill-opacity="0.3"/>
+
+  <!-- Wordmark -->
+  <text x="140" y="72" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="44" font-weight="700" letter-spacing="-0.6">
+    <tspan fill="#38bdf8">p</tspan><tspan fill="#f8fafc">TFTP</tspan><tspan fill="#2dd4bf">d</tspan>
+  </text>
+
+  <!-- Tagline -->
+  <text x="141" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#94a3b8" letter-spacing="0.15">Pure-Python TFTP &amp; PXE Tool Suite</text>
+
+  <!-- Right-side protocol metadata pills -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600">
+    <rect x="462" y="25" width="96" height="24" rx="6" fill="#0c2238" stroke="#1e4b73" stroke-width="1"/>
+    <circle cx="475" cy="37" r="3" fill="#38bdf8"/>
+    <text x="484" y="40.5" fill="#bae6fd">TFTP · 69</text>
+
+    <rect x="462" y="56" width="96" height="24" rx="6" fill="#0c282b" stroke="#1b545a" stroke-width="1"/>
+    <circle cx="475" cy="68" r="3" fill="#2dd4bf"/>
+    <text x="484" y="71.5" fill="#99f6e4">DHCP · 67</text>
+
+    <rect x="462" y="87" width="96" height="24" rx="6" fill="#1b1d3a" stroke="#373c73" stroke-width="1"/>
+    <circle cx="475" cy="99" r="3" fill="#818cf8"/>
+    <text x="484" y="102.5" fill="#c7d2fe">PY 3.11+</text>
+  </g>
+</svg>
