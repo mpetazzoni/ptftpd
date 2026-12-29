@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.1.1 (2026-12-28)
+
+### Added
+
+- Generic zero-dependency table-driven protocol FSM core (`ptftplib/fsm.py`) with `TransferState` and `TransferEvent` (#47).
+- TFTP loopback benchmark suite (`tests/integration/bench_tftp.py`) with CI workflow artifacts and step summary.
+- `--timeout` and `--stale-timeout` parity on `pxed` (#44).
+- Markdown `README.md` and `CHANGELOG.md` with SVG logo, badges, and `pxed`-centered architecture diagram (#43).
+
+### Changed
+
+- Migrated `TFTPState`, `TFTPServer`, and `TFTPClient` onto explicit validated FSM transitions (#47).
+- Extracted shared `ptftplib/_netboot.py` helpers and migrated `dhcpd`, `bootpd`, and `pxed` from `optparse` to `argparse` with clean `Ctrl-C` exit code `130` across all CLIs (#44).
+- Refactored `ptftplib/` to McCabe complexity <= 10 and enabled Ruff `C901` enforcement (#46); removed dead pre-2.0 compatibility code (#45).
+- Avoided per-packet `settimeout()` and redundant clock calls in `TFTPClient._transfer_loop()`.
+- Hardened `publish.yml` so `.deb` builds and `debian/changelog` checks gate PyPI publishing, included `/bin` in sdist, and hardened `scripts/build-debs.sh` (#44).
+
+### Fixed
+
+- Hardened DHCP/BOOTP/PXE framing validation, RFC 2131 `flags`/`ciaddr`/300-byte reply padding, `--accept-known-clients` renewal expiry refresh, resilient raw-socket loop and clean shutdown, `pxed` fatal DHCP error propagation, and `debian/watch` extension capture (#44).
+- Fixed TFTP late/duplicate OACK handling, OACK upper bounds and `windowsize` cap alignment, `stale_timeout` vs `last_seen`, RFC 7440 §5 partial-window receiver timeout ACKs, transfer-scoped OACK timeout/deadline, `dynamic_file_handler` `ENOENT`-only fallback and handle cleanup, WRQ in-jail symlink checks, server/client transfer notifications, `RawIOBase` short I/O loops, `os_errno` separation, and `TFTPServerHandler._respond()` activity-timestamp ordering (#45, #46).
+
 ## 2.1.0 (2026-12-28)
 
 ### Added
